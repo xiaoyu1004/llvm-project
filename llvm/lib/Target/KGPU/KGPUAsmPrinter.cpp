@@ -74,7 +74,6 @@ public:
   void emitFunctionBodyStart() override;
   void emitFunctionBodyEnd() override;
   void emitInstruction(const MachineInstr *MI) override;
-  void resolveBankConflicts(MachineFunction &MF);
 };
 
 bool KGPUAsmPrinter::doInitialization(Module &M) {
@@ -86,127 +85,7 @@ bool KGPUAsmPrinter::doFinalization(Module &M) {
   return false;
 }
 
-void KGPUAsmPrinter::resolveBankConflicts(MachineFunction &MF) {
-  const MCRegisterInfo *MRI = TM.getMCRegisterInfo();
-  const TargetRegisterClass &GPRCls = KGPU::GPR32RegClass;
-  BitVector Reserved = MF.getSubtarget().getRegisterInfo()->getReservedRegs(MF);
-  std::array<MCRegister, 128> EncToReg{};
-  for (unsigned RegNo = 1; RegNo < MRI->getNumRegs(); ++RegNo) {
-    MCRegister MR(RegNo);
-    if (!GPRCls.contains(MR))
-      continue;
-    unsigned Enc = MRI->getEncodingValue(MR);
-    if (Enc < EncToReg.size())
-      EncToReg[Enc] = MR;
-  }
-  auto IsAvailable = [&](unsigned Enc) -> bool {
-    if (Enc >= EncToReg.size() || !EncToReg[Enc].isValid())
-      return false;
-    MCRegister MR = EncToReg[Enc];
-    return MR != KGPU::RZ && !Reserved.test(MR);
-  };
-  auto UsedCounts = [&]() {
-    std::array<unsigned, 128> Used{};
-    for (const MachineBasicBlock &MBB : MF)
-      for (const MachineInstr &MI : MBB)
-        for (const MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg() || !MO.getReg())
-            continue;
-          MCRegister MR = MO.getReg().asMCReg();
-          if (!GPRCls.contains(MR) || MR == KGPU::RZ)
-            continue;
-          unsigned Enc = MRI->getEncodingValue(MR);
-          if (Enc < Used.size())
-            Used[Enc]++;
-        }
-    return Used;
-  };
-  auto RenameEnc = [&](unsigned FromEnc, unsigned ToEnc) {
-    MCRegister FromMR = EncToReg[FromEnc];
-    MCRegister ToMR = EncToReg[ToEnc];
-    for (MachineBasicBlock &MBB : MF)
-      for (MachineInstr &MI : MBB)
-        for (MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg() || !MO.getReg())
-            continue;
-          MCRegister MR = MO.getReg().asMCReg();
-          if (MR == FromMR)
-            MO.setReg(Register(ToMR));
-          else if (MR == ToMR)
-            MO.setReg(Register(FromMR));
-        }
-  };
-  for (unsigned Iter = 0; Iter < 512; ++Iter) {
-    bool Changed = false;
-    auto Used = UsedCounts();
-    for (MachineBasicBlock &MBB : MF) {
-      for (MachineInstr &MI : MBB) {
-        SmallVector<unsigned, 4> Sources;
-        for (const MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg() || MO.isDef() || !MO.getReg())
-            continue;
-          MCRegister MR = MO.getReg().asMCReg();
-          if (!GPRCls.contains(MR) || MR == KGPU::RZ)
-            continue;
-          Sources.push_back(MRI->getEncodingValue(MR));
-        }
-        if (Sources.size() < 3)
-          continue;
-        unsigned Counts[4] = {0, 0, 0, 0};
-        for (unsigned Enc : Sources)
-          Counts[Enc % 4]++;
-        for (unsigned Bank = 0; Bank < 4 && !Changed; ++Bank) {
-          if (Counts[Bank] < 3)
-            continue;
-          unsigned SrcEnc = 0;
-          bool HaveSrc = false;
-          for (unsigned Enc : Sources) {
-            if (Enc % 4 == Bank && IsAvailable(Enc)) {
-              SrcEnc = Enc;
-              HaveSrc = true;
-              break;
-            }
-          }
-          if (!HaveSrc)
-            continue;
-          unsigned Partner = 0;
-          bool Found = false;
-          for (unsigned Enc = 0; Enc < 128; ++Enc) {
-            if (!IsAvailable(Enc) || Enc == SrcEnc || Enc % 4 == Bank)
-              continue;
-            if (Used[Enc] == 0) {
-              Partner = Enc;
-              Found = true;
-              break;
-            }
-          }
-          if (!Found) {
-            for (unsigned Enc = 0; Enc < 128; ++Enc) {
-              if (!IsAvailable(Enc) || Enc == SrcEnc || Enc % 4 == Bank)
-                continue;
-              Partner = Enc;
-              Found = true;
-              break;
-            }
-          }
-          if (!Found)
-            continue;
-          RenameEnc(SrcEnc, Partner);
-          Changed = true;
-        }
-        if (Changed)
-          break;
-      }
-      if (Changed)
-        break;
-    }
-    if (!Changed)
-      break;
-  }
-}
-
 void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
-  resolveBankConflicts(MF);
   const Function &F = MF.getFunction();
   const MCRegisterInfo *MRI = TM.getMCRegisterInfo();
   const TargetRegisterClass &GPRCls = KGPU::GPR32RegClass;

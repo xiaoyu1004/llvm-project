@@ -583,8 +583,8 @@ attributes #2 = { convergent mustprogress noinline norecurse nounwind "denormal-
 ; CHECK: .entry spill_kernel
 ; CHECK: .scratch 15
 ; CHECK: .hidden 2
-; CHECK-NEXT: ULDC UR0, [URZ + 8]
-; CHECK-NEXT: ULDC UR1, [URZ + 9]
-; CHECK-NEXT: ULDC UR2, [URZ + 4]
+; CHECK-DAG: ULDC UR0, [URZ + 8]
+; CHECK-DAG: ULDC UR1, [URZ + 9]
+; CHECK-DAG: ULDC UR2, [URZ + 4]
 ; CHECK: LDG
 ; CHECK: STG

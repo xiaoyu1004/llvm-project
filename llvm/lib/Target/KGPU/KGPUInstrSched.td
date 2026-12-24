@@ -6,26 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Minimal scheduling model for the KGPU target. This is intentionally small
-// for the initial MC bring-up; detailed latency and resource modelling is
-// added with the full scheduler.
+// The v1 model lives in KGPUSchedV1.td.  This file is the include point kept
+// for the target description.
 //
 //===----------------------------------------------------------------------===//
 
-def KGPUSchedModel : SchedMachineModel {
-  let IssueWidth = 1;
-  let MicroOpBufferSize = 0;
-  let LoadLatency = 1;
-  let MispredictPenalty = 4;
-  let CompleteModel = 0;
-}
-
-def KGPUDispatch : ProcResource<1>;
-
-def KGPUWriteALU : SchedWrite;
-def KGPUWriteNOP : SchedWrite;
-
-let SchedModel = KGPUSchedModel in {
-  def : WriteRes<KGPUWriteALU, [KGPUDispatch]> { let Latency = 1; }
-  def : WriteRes<KGPUWriteNOP, [KGPUDispatch]> { let Latency = 1; }
-}
+include "KGPUSchedV1.td"

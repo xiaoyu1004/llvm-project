@@ -18,7 +18,7 @@ include "KGPUInstrFormats.td"
 // NOP (opcode 0x00), I24 format with Dst = RZ.
 def NOP : KGPUI24Format<(outs), (ins PRED:$guard, i32imm:$guardinv), "nop", 0x00> {
   let Dst = 127;
-  let SchedRW = [KGPUWriteNOP];
+  let SchedRW = [WriteKNOP];
 }
 
 // EXIT (opcode 0x34), I24 format with zero payload.
@@ -208,13 +208,21 @@ def FP_MUFU : KGPURFormat<(outs GPR32:$dst),
                           "fp_mufu", 0x0D>;
 
 // LDG (opcode 0x35), I16: Rd = global[size][Ra + simm16].
-def LDG : KGPUI16Format<(outs GPR32:$dst), (ins GPR32:$base, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "ldg", 0x35>;
+def LDG : KGPUI16Format<(outs GPR32:$dst), (ins GPR32:$base, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "ldg", 0x35> {
+  let mayLoad = 1;
+}
 // LDG.UR (opcode 0x36), R: Rd = global[size][URa + Rb + simm7*4].
-def LDG_UR : KGPURFormat<(outs GPR32:$dst), (ins UR32:$base, GPR32:$index, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "ldg.ur", 0x36>;
+def LDG_UR : KGPURFormat<(outs GPR32:$dst), (ins UR32:$base, GPR32:$index, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "ldg.ur", 0x36> {
+  let mayLoad = 1;
+}
 // STG (opcode 0x37), I16: global[size][Ra + simm16] = SrcD.
-def STG : KGPUI16Format<(outs), (ins GPR32:$data, GPR32:$base, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "stg", 0x37>;
+def STG : KGPUI16Format<(outs), (ins GPR32:$data, GPR32:$base, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "stg", 0x37> {
+  let mayStore = 1;
+}
 // STG.UR (opcode 0x38), R: global[size][URa + Rb + simm7*4] = SrcD.
-def STG_UR : KGPURFormat<(outs), (ins GPR32:$data, UR32:$base, GPR32:$index, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "stg.ur", 0x38>;
+def STG_UR : KGPURFormat<(outs), (ins GPR32:$data, UR32:$base, GPR32:$index, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "stg.ur", 0x38> {
+  let mayStore = 1;
+}
 
 // C09 raw-printed memory and warp instructions. These carry explicit operands
 // for the machine verifier and register allocator; KGPUAsmPrinter emits the

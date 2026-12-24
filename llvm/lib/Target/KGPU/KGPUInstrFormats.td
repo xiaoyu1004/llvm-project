@@ -21,7 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 class KGPUInst<dag outs, dag ins, string asmstr, list<dag> pattern = []>
-    : Instruction, Sched<[KGPUWriteALU]> {
+    : Instruction, Sched<[WriteKFast]> {
   field bits<64> Inst;
   field bits<64> SoftFail = 0;
 

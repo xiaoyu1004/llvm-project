@@ -21,6 +21,8 @@ add_llvm_target(KGPUCodeGen
   KGPUISelLowering.cpp
   KGPUIRPasses.cpp
   KGPUInstrInfo.cpp
+  KGPUSchedSupport.cpp
+  KGPUSchedulePasses.cpp
   KGPUMCInstLower.cpp
   KGPURegisterInfo.cpp
   KGPUSubtarget.cpp

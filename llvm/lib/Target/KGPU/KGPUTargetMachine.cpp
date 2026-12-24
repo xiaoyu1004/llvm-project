@@ -9,6 +9,7 @@
 #include "KGPUTargetMachine.h"
 #include "KGPUISel.h"
 #include "KGPUIRPasses.h"
+#include "KGPUSchedulePasses.h"
 #include "KGPUTargetTransformInfo.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -54,8 +55,20 @@ public:
 
   void addMachineSSAOptimization() override {}
   void addMachineLateOptimization() override {}
-  void addPreSched2() override {}
+  void addPostRegAlloc() override { addPass(createKGPUBankRepairPass()); }
+  void addPreSched2() override {
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createKGPUPostRASchedulerPass());
+  }
+  void addPreEmitPass2() override {
+    addPass(createKGPUAnnotateHintsPass());
+    addPass(createKGPUVerifyMachinePass());
+  }
   void addBlockPlacement() override {}
+  ScheduleDAGInstrs *
+  createMachineScheduler(MachineSchedContext *C) const override {
+    return createKGPUScheduleStrategy(C);
+  }
 };
 
 } // end anonymous namespace
@@ -89,6 +102,7 @@ KGPUTargetMachine::KGPUTargetMachine(const Target &T, const Triple &TT,
                            "', expected 'kgpu-v1'",
                        false);
   initializeKGPUISelPass(*PassRegistry::getPassRegistry());
+  initializeKGPUSchedulePasses(*PassRegistry::getPassRegistry());
   this->TLOF = std::make_unique<TargetLoweringObjectFileELF>();
   std::string CPUName = CPU.empty() ? std::string("kgpu-v1") : CPU.str();
   Subtarget = std::make_unique<KGPUSubtarget>(TT, CPUName, CPUName, FS, *this);

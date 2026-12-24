@@ -12,11 +12,12 @@ include "KGPUInstrSched.td"
 include "KGPURegisterInfo.td"
 include "KGPUCallingConv.td"
 include "KGPUInstrInfo.td"
+include "KGPUSchedV1Bindings.td"
 
 def KGPUInstrInfo : InstrInfo;
 
 // K-ISA v1 processor.
-def : ProcessorModel<"kgpu-v1", KGPUSchedModel, []>;
+def : ProcessorModel<"kgpu-v1", KGPUV1Model, []>;
 
 def KGPUInstPrinter : AsmWriter {
   string AsmWriterClassName = "InstPrinter";
