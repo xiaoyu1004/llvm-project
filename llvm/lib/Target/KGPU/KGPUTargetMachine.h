@@ -15,6 +15,8 @@
 
 namespace llvm {
 
+class PassBuilder;
+
 class KGPUTargetMachine : public CodeGenTargetMachineImpl {
 public:
   KGPUTargetMachine(const Target &T, const Triple &TT, StringRef CPU,
@@ -24,6 +26,9 @@ public:
                     bool JIT);
 
   TargetTransformInfo getTargetTransformInfo(const Function &F) const override;
+
+  TargetPassConfig *createPassConfig(PassManagerBase &PM) override;
+  void registerPassBuilderCallbacks(PassBuilder &PB) override;
 
   // Minimal C02 stub: no SelectionDAG lowering is implemented yet.
   const TargetSubtargetInfo *getSubtargetImpl(const Function &) const override {

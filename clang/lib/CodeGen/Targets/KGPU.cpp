@@ -105,7 +105,6 @@ void emitKernelMetadata(CodeGenModule &CGM, const FunctionDecl *FD,
                         llvm::Function *F) {
   llvm::Module &M = CGM.getModule();
   llvm::LLVMContext &Ctx = M.getContext();
-  ASTContext &AC = CGM.getContext();
 
   llvm::SmallVector<llvm::Metadata *, 16> Vals;
   Vals.push_back(llvm::MDString::get(Ctx, "kgpu.kernel.v1"));
@@ -153,6 +152,14 @@ public:
       CodeGenModule &CGM,
       const llvm::MapVector<GlobalDecl, StringRef> &MangledDeclNames)
       const override {
+    if (CGM.getLangOpts().KGPUStrictFP &&
+        !CGM.getModule().getNamedMetadata("kgpu.fp_mode")) {
+      llvm::LLVMContext &Ctx = CGM.getModule().getContext();
+      llvm::MDNode *ModeNode = llvm::MDNode::get(
+          Ctx, {llvm::MDString::get(Ctx, "strict")});
+      CGM.getModule().getOrInsertNamedMetadata("kgpu.fp_mode")
+          ->addOperand(ModeNode);
+    }
     for (const auto &Entry : MangledDeclNames) {
       const Decl *D = Entry.first.getDecl();
       const auto *FD = dyn_cast_or_null<FunctionDecl>(D);

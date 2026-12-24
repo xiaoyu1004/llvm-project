@@ -7,13 +7,36 @@
 //===----------------------------------------------------------------------===//
 
 #include "KGPUTargetMachine.h"
+#include "KGPUIRPasses.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/TargetParser/Triple.h"
 
 using namespace llvm;
+
+namespace {
+
+class KGPUPassConfig : public TargetPassConfig {
+public:
+  KGPUPassConfig(TargetMachine &TM, PassManagerBase &PM)
+      : TargetPassConfig(TM, PM) {}
+
+  void addIRPasses() override {
+    addPass(createKGPUVerifyInputLegacyPass());
+    TargetPassConfig::addIRPasses();
+    addPass(createKGPUPrepareDeviceLibLegacyPass());
+    addPass(createKGPUProtectFPLegacyPass());
+    addPass(createKGPUInferAddressSpacesLegacyPass());
+    addPass(createKGPULowerKernelArgsLegacyPass());
+    addPass(createKGPUVerifyIRLegacyPass());
+  }
+};
+
+} // end anonymous namespace
 
 static std::string computeKGPUDataLayout() {
   // K-ISA: little-endian ILP32 with explicit address spaces.
@@ -49,4 +72,49 @@ KGPUTargetMachine::KGPUTargetMachine(const Target &T, const Triple &TT,
 TargetTransformInfo
 KGPUTargetMachine::getTargetTransformInfo(const Function &F) const {
   return TargetTransformInfo(F.getDataLayout());
+}
+
+TargetPassConfig *KGPUTargetMachine::createPassConfig(PassManagerBase &PM) {
+  return new KGPUPassConfig(*this, PM);
+}
+
+void KGPUTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  PB.registerPipelineParsingCallback(
+      [](StringRef Name, ModulePassManager &MPM,
+         ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name == "kgpu-verify-input") {
+          MPM.addPass(KGPUVerifyInputPass());
+          return true;
+        }
+        if (Name == "kgpu-prepare-device-lib") {
+          MPM.addPass(KGPUPrepareDeviceLibPass());
+          return true;
+        }
+        if (Name == "kgpu-protect-fp") {
+          MPM.addPass(KGPUProtectFPPass());
+          return true;
+        }
+        if (Name == "kgpu-infer-address-spaces") {
+          MPM.addPass(KGPUInferAddressSpacesPass());
+          return true;
+        }
+        if (Name == "kgpu-lower-kernel-args") {
+          MPM.addPass(KGPULowerKernelArgsPass());
+          return true;
+        }
+        if (Name == "kgpu-verify-ir") {
+          MPM.addPass(KGPUVerifyIRPass());
+          return true;
+        }
+        if (Name == "kgpu-device-pipeline" ||
+            Name == "kgpu-device-pipeline-o0") {
+          addKGPUDevicePipeline(MPM, /*EnableOpt=*/false);
+          return true;
+        }
+        if (Name == "kgpu-device-pipeline-o2") {
+          addKGPUDevicePipeline(MPM, /*EnableOpt=*/true);
+          return true;
+        }
+        return false;
+      });
 }

@@ -15,17 +15,24 @@ tablegen(LLVM KGPUGenSubtargetInfo.inc -gen-subtarget)
 add_public_tablegen_target(KGPUCommonTableGen)
 
 add_llvm_target(KGPUCodeGen
+  KGPUIRPasses.cpp
   KGPUTargetMachine.cpp
+
+  DEPENDS
+  intrinsics_gen
+  KGPUCommonTableGen
 
   LINK_COMPONENTS
   Analysis
   CodeGen
   CodeGenTypes
   Core
+  InstCombine
   KGPUAsmParser
   KGPUDesc
   KGPUInfo
   MC
+  Scalar
   Support
   Target
   TargetParser

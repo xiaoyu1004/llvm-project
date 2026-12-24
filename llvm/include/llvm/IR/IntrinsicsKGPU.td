@@ -19,4 +19,6 @@ let TargetPrefix = "kgpu" in {
   def int_kgpu_read_nctaid_x : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.nctaid.x">;
   def int_kgpu_read_nctaid_y : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.nctaid.y">;
   def int_kgpu_read_nctaid_z : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.nctaid.z">;
+
+  def int_kgpu_param_load_i32 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty], [IntrNoMem], "llvm.kgpu.param.load.i32">;
 }
