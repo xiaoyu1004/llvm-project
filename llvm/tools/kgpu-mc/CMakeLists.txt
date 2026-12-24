@@ -30,3 +30,15 @@ target_link_libraries(kgpu-emit PRIVATE
   LLVMKGPUDisassembler
   LLVMKGPUInfo
   )
+
+add_llvm_tool(kgpu-verify
+  kgpu-verify.cpp
+  KGPURawAssembler.cpp
+  PARTIAL_SOURCES_INTENDED
+  )
+target_link_libraries(kgpu-verify PRIVATE
+  LLVMKGPUDesc
+  LLVMKGPUAsmParser
+  LLVMKGPUDisassembler
+  LLVMKGPUInfo
+  )

@@ -21,6 +21,12 @@ bool assembleToRaw(llvm::StringRef Text, bool RequireControl,
 bool disassembleExact(llvm::ArrayRef<uint8_t> Bytes, std::string &Out,
                       std::string &Err);
 
+/// Run the C++ control-header scheduler/verifier on KASM text.  Labels are
+/// resolved inside the image; every produced raw word is verified before it is
+/// returned.  ExactKasm receives the controlled KASM text.
+bool scheduleKasmText(llvm::StringRef Text, std::vector<uint8_t> &RawOut,
+                      std::string &ExactKasm, std::string &Err);
+
 } // namespace kgpumc
 
 #endif

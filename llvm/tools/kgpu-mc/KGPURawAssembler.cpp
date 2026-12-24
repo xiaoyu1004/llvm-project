@@ -1,6 +1,7 @@
 //===-- KGPURawAssembler.cpp - Raw K-ISA assembler/disassembler ---------===//
 
 #include "KGPURawAssembler.h"
+#include "MCTargetDesc/KGPUControl.h"
 #include "MCTargetDesc/KGPUInstCodec.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -28,6 +29,8 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 #include <algorithm>
+#include <cctype>
+#include <map>
 #include <cctype>
 
 using namespace llvm;
@@ -329,6 +332,129 @@ bool kgpumc::disassembleExact(ArrayRef<uint8_t> Bytes, std::string &Out,
     }
     Out += KGPU::formatInst(DI, /*Exact=*/true);
     Out += "\n";
+  }
+  return true;
+}
+
+namespace {
+
+static bool isLabelToken(StringRef S, std::string &Name) {
+  if (S.empty() || S.back() != ':')
+    return false;
+  StringRef T = S.drop_back();
+  if (T.empty())
+    return false;
+  if (!(std::isalpha(static_cast<unsigned char>(T[0])) || T[0] == '_'))
+    return false;
+  for (char C : T)
+    if (!(std::isalnum(static_cast<unsigned char>(C)) || C == '_'))
+      return false;
+  Name = T.str();
+  return true;
+}
+
+} // namespace
+
+bool kgpumc::scheduleKasmText(StringRef Text, std::vector<uint8_t> &RawOut,
+                              std::string &ExactKasm, std::string &Err) {
+  Err.clear();
+  RawOut.clear();
+  ExactKasm.clear();
+  struct Item {
+    enum Kind { Directive, Label, Inst } K = Directive;
+    std::string Text;
+    int Idx = -1;
+  };
+  std::vector<Item> Items;
+  std::vector<KGPU::DecodedInst> Insts;
+  std::map<std::string, int> Labels;
+  size_t Pos = 0;
+  size_t LineNo = 0;
+  while (Pos <= Text.size()) {
+    size_t Eol = Text.find('\n', Pos);
+    StringRef Raw = (Eol == StringRef::npos) ? Text.drop_front(Pos)
+                                             : Text.slice(Pos, Eol);
+    ++LineNo;
+    if (!Raw.empty() && Raw.back() == '\r')
+      Raw = Raw.drop_back();
+    std::string T = trimCopy(Raw);
+    if (T.empty()) {
+      if (Eol == StringRef::npos)
+        break;
+      Pos = Eol + 1;
+      continue;
+    }
+    if (T[0] == '#' || T[0] == ';' || (T.size() > 1 && T[0] == '/' && T[1] == '/')) {
+      if (Eol == StringRef::npos)
+        break;
+      Pos = Eol + 1;
+      continue;
+    }
+    std::string Label;
+    if (isLabelToken(StringRef(T), Label)) {
+      if (Labels.count(Label)) {
+        Err = "line " + std::to_string(LineNo) + ": duplicate label '" + Label + "'";
+        return false;
+      }
+      Labels[Label] = static_cast<int>(Insts.size());
+      Items.push_back(Item{Item::Label, Label + ":", -1});
+    } else if (T[0] == '.') {
+      Items.push_back(Item{Item::Directive, T, -1});
+    } else {
+      KGPU::DecodedInst DI;
+      std::string PErr;
+      if (!KGPU::parseKasmLine(StringRef(T), DI, /*RequireControl=*/false, PErr)) {
+        Err = "line " + std::to_string(LineNo) + ": " + PErr;
+        return false;
+      }
+      int Idx = static_cast<int>(Insts.size());
+      Insts.push_back(DI);
+      Items.push_back(Item{Item::Inst, T, Idx});
+    }
+    if (Eol == StringRef::npos)
+      break;
+    Pos = Eol + 1;
+  }
+  // Resolve branch targets now that all instruction indices are known.
+  for (size_t I = 0; I < Insts.size(); ++I) {
+    KGPU::DecodedInst &DI = Insts[I];
+    if (!DI.HasTargetSymbol)
+      continue;
+    auto It = Labels.find(DI.TargetSymbol);
+    if (It == Labels.end()) {
+      Err = "unresolved external symbol '" + DI.TargetSymbol +
+            "' in a raw K-ISA image";
+      return false;
+    }
+    int Delta = It->second - static_cast<int>(I);
+    DI.Imm24 = static_cast<uint32_t>(Delta) & 0xFFFFFFu;
+  }
+  KGPU::annotateReuse(Insts);
+  KGPU::ScheduleStats Stats;
+  if (!KGPU::scheduleControls(Insts, Stats, Err))
+    return false;
+  std::vector<uint64_t> Words(Insts.size(), 0);
+  for (size_t I = 0; I < Insts.size(); ++I) {
+    std::string EErr;
+    if (!KGPU::encodeWord(Insts[I], Words[I], EErr)) {
+      Err = "instruction " + std::to_string(I) + ": " + EErr;
+      return false;
+    }
+  }
+  std::string VErr;
+  if (!KGPU::verifyImage(llvm::ArrayRef<uint64_t>(Words), VErr)) {
+    Err = "C++ raw verifier rejected scheduled image: " + VErr;
+    return false;
+  }
+  for (uint64_t W : Words) {
+    for (unsigned B = 0; B < 8; ++B)
+      RawOut.push_back(static_cast<uint8_t>((W >> (8 * B)) & 0xFF));
+  }
+  for (const Item &It : Items) {
+    if (It.K == Item::Inst)
+      ExactKasm += KGPU::formatInst(Insts[It.Idx], /*Exact=*/true) + "\n";
+    else
+      ExactKasm += It.Text + "\n";
   }
   return true;
 }
