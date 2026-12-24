@@ -14,7 +14,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/KGPUMCTargetDesc.h"
+#include "MCTargetDesc/KGPUFixupKinds.h"
 #include "llvm/MC/MCCodeEmitter.h"
+#include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCRegisterInfo.h"
@@ -72,6 +74,18 @@ void KGPUMCCodeEmitter::encodeInstruction(const MCInst &MI,
                                           SmallVectorImpl<char> &CB,
                                           SmallVectorImpl<MCFixup> &Fixups,
                                           const MCSubtargetInfo &STI) const {
+  if (MI.getOpcode() == KGPU::RAW) {
+    if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm())
+      report_fatal_error("KGPU: RAW instruction is missing its word", false);
+    uint64_t Word = static_cast<uint64_t>(MI.getOperand(0).getImm());
+    if (MI.getNumOperands() > 1 && MI.getOperand(1).isExpr())
+      Fixups.push_back(MCFixup::create(
+          0, MI.getOperand(1).getExpr(),
+          MCFixupKind(KGPU::FIXUP_KGPU_PCREL24)));
+    for (unsigned I = 0; I != 8; ++I)
+      CB.push_back(static_cast<char>((Word >> (8 * I)) & 0xff));
+    return;
+  }
   unsigned N = MI.getNumOperands();
   if (N < 2)
     report_fatal_error(

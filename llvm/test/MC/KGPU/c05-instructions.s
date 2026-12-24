@@ -83,5 +83,5 @@ iadd3 r0, r1, r128, rz
 uldc ur0, [urz + 2048]
 
 #--- bad-mod.s
-# BAD-MOD: error: invalid operand for instruction 'ldg.64'
-ldg.64 r0, [r1 + 0]
+# BAD-MOD: error: invalid operand for instruction 'ldg.16'
+ldg.16 r0, [r1 + 0]

@@ -39,8 +39,8 @@ bogus
 # BAD-ZERO: warning: invalid instruction encoding
 
 #--- unimplemented.bin
-# Opcode 0x3f is in range but not implemented.
-[000000f8ff0ee017]
+# Opcode 0x3f (SYS_CTRL_OP) with reserved subopcode 0xF.
+[0f0000f8ff0ee017]
 # BAD-UNIMPL: warning: invalid instruction encoding
 
 #--- cpu-error.txt

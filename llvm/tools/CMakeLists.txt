@@ -49,6 +49,7 @@ add_llvm_external_project(bolt)
 
 # Automatically add remaining sub-directories containing a 'CMakeLists.txt'
 # file as external projects.
+add_llvm_tool_subdirectory(kgpu-mc)
 add_llvm_implicit_projects()
 
 add_llvm_external_project(polly)

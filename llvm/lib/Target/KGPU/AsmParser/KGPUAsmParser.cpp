@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "MCTargetDesc/KGPUInstCodec.h"
 #include "MCTargetDesc/KGPUMCTargetDesc.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/ADT/SmallVector.h"
@@ -161,6 +162,7 @@ class KGPUAsmParser : public MCTargetAsmParser {
                                OperandVector &Operands, MCStreamer &Out,
                                uint64_t &ErrorInfo,
                                bool MatchingInlineAsm) override;
+  ParseStatus parseDirective(AsmToken DirectiveID) override;
 
   bool parseReg(MCRegister &R);
   bool parseImm(int64_t &V);
@@ -1064,57 +1066,71 @@ bool KGPUAsmParser::parseInstruction(ParseInstructionInfo & /*Info*/,
   Operands.push_back(std::make_unique<KGPUOperand>(Name, NameLoc));
   Pending.clear();
   PendingValid = false;
-  MCRegister Guard = KGPU::PT;
-  int64_t GuardInv = 0;
-  if (Name.starts_with("@")) {
-    StringRef G = Name.drop_front(1);
-    if (G.starts_with("!")) {
-      GuardInv = 1;
-      G = G.drop_front(1);
-    }
-    if (!lookupReg(G, Guard) ||
-        (!MRI->getRegClass(KGPU::PREDRegClassID).contains(Guard) &&
-         !MRI->getRegClass(KGPU::UPREDRegClassID).contains(Guard))) {
-      Error(NameLoc, "invalid predicate guard");
-      Parser.eatToEndOfStatement();
-      return true;
-    }
-    if (Parser.getTok().isNot(AsmToken::Identifier)) {
-      Error(NameLoc, "expected instruction mnemonic after predicate guard");
-      Parser.eatToEndOfStatement();
-      return true;
-    }
-    Name = Parser.getTok().getString();
-    Parser.Lex();
+  // Recover the full statement text from the source buffer so that the native
+  // KASM codec can share one parser between llvm-mc and kgpu-mc.
+  const char *Start = NameLoc.getPointer();
+  const char *End = Start;
+  while (*End && *End != '\n' && *End != '\r')
+    ++End;
+  StringRef Line(Start, static_cast<size_t>(End - Start));
+  // Derive the mnemonic spelling for diagnostics.
+  StringRef DiagText = Line;
+  if (DiagText.starts_with("@")) {
+    size_t P = DiagText.find_first_of(" \t");
+    if (P != StringRef::npos)
+      DiagText = DiagText.drop_front(P + 1);
   }
-  std::string FullName = Name.str();
-  while (Parser.getTok().is(AsmToken::Dot)) {
-    Parser.Lex();
-    if (Parser.getTok().isNot(AsmToken::Identifier) &&
-        Parser.getTok().isNot(AsmToken::Integer)) {
-      Error(Parser.getTok().getLoc(), "expected mnemonic modifier after '.'");
-      Parser.eatToEndOfStatement();
-      return true;
-    }
-    FullName += ".";
-    FullName += Parser.getTok().getString();
-    Parser.Lex();
-  }
-  ParseError = false;
-  if (!parseActualInstruction(FullName, NameLoc, Guard, GuardInv)) {
-    if (!ParseError)
-      Error(NameLoc, "invalid operand for instruction '" + FullName + "'");
+  size_t Sp = DiagText.find_first_of(" \t");
+  StringRef FullName =
+      (Sp == StringRef::npos) ? DiagText : DiagText.slice(0, Sp);
+  KGPU::DecodedInst DI;
+  std::string Err;
+  if (!KGPU::parseKasmLine(Line, DI, /*RequireControl=*/false, Err)) {
+    bool UnknownMnem =
+        StringRef(Err).starts_with("unrecognized instruction mnemonic") ||
+        StringRef(Err).starts_with("invalid instruction mnemonic");
+    if (UnknownMnem)
+      Error(NameLoc, Err);
+    else
+      Error(NameLoc, "invalid operand for instruction '" + FullName.str() + "'");
     Parser.eatToEndOfStatement();
     return true;
   }
-  if (Parser.getTok().isNot(AsmToken::EndOfStatement)) {
-    Error(Parser.getTok().getLoc(), "unexpected token in operand list");
+  uint64_t Word = 0;
+  if (!KGPU::encodeWord(DI, Word, Err)) {
+    Error(NameLoc, "invalid operand for instruction '" + FullName.str() + "'");
     Parser.eatToEndOfStatement();
     return true;
   }
-  Parser.Lex(); // Consume EndOfStatement.
+  Pending.setOpcode(KGPU::RAW);
+  Pending.addOperand(MCOperand::createImm(static_cast<int64_t>(Word)));
+  if (DI.HasTargetSymbol) {
+    MCContext &Ctx = Parser.getContext();
+    MCSymbol *Sym = Ctx.getOrCreateSymbol(DI.TargetSymbol);
+    const MCExpr *E = MCSymbolRefExpr::create(Sym, Ctx);
+    Pending.addOperand(MCOperand::createExpr(E));
+  }
+  while (!Parser.getTok().is(AsmToken::EndOfStatement) &&
+         !Parser.getTok().is(AsmToken::Eof))
+    Parser.Lex();
+  if (Parser.getTok().is(AsmToken::EndOfStatement))
+    Parser.Lex();
   PendingValid = true;
   return false;
+}
+
+ParseStatus KGPUAsmParser::parseDirective(AsmToken DirectiveID) {
+  StringRef D = DirectiveID.getString();
+  static const char *const Directives[] = {
+      ".entry", ".endentry", ".warps", ".regs", ".smem",
+      ".scratch", ".hidden", ".const", ".text", ".kernel"};
+  for (const char *Name : Directives) {
+    if (D == Name) {
+      Parser.eatToEndOfStatement();
+      return ParseStatus::Success;
+    }
+  }
+  return MCTargetAsmParser::parseDirective(DirectiveID);
 }
 
 bool KGPUAsmParser::matchAndEmitInstruction(SMLoc IdLoc, unsigned &Opcode,

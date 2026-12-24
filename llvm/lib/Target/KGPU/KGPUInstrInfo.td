@@ -339,3 +339,10 @@ def MEMBAR : KGPUI16Format<(outs),
   let mayLoad = 1;
   let mayStore = 1;
 }
+
+
+// Pseudo instruction used by the native MC layer to transport a fully encoded
+// 64-bit K-ISA word through MCInst/InstPrinter/MCCodeEmitter/Disassembler.
+def RAW : KGPUI24Format<(outs), (ins i64imm:$word), "raw", 0x00> {
+  let isPseudo = 1;
+}

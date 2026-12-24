@@ -7,12 +7,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "KGPUInstPrinter.h"
+#include "MCTargetDesc/KGPUInstCodec.h"
 #include "MCTargetDesc/KGPUMCTargetDesc.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include <string>
@@ -314,6 +317,34 @@ std::string KGPUInstPrinter::formatMnemonic(const MCInst &MI) const {
 void KGPUInstPrinter::printInst(const MCInst *MI, uint64_t Address,
                                 StringRef Annot, const MCSubtargetInfo &STI,
                                 raw_ostream &O) {
+  if (MI->getOpcode() == KGPU::RAW) {
+    if (MI->getNumOperands() < 1 || !MI->getOperand(0).isImm()) {
+      O << "<invalid raw instruction>";
+      return;
+    }
+    uint64_t Word = static_cast<uint64_t>(MI->getOperand(0).getImm());
+    KGPU::DecodedInst DI;
+    std::string Err;
+    if (!KGPU::decodeWord(Word, DI, Err)) {
+      O << "<invalid>";
+      return;
+    }
+    if (MI->getNumOperands() > 1 && MI->getOperand(1).isExpr()) {
+      const MCExpr *E = MI->getOperand(1).getExpr();
+      if (E->getKind() == MCExpr::SymbolRef) {
+        const auto *SRE = static_cast<const MCSymbolRefExpr *>(E);
+        DI.TargetSymbol = SRE->getSymbol().getName().str();
+        DI.HasTargetSymbol = true;
+      }
+    }
+    std::string Txt = KGPU::formatInst(DI, /*Exact=*/false);
+    if (Txt.empty() || Txt[0] != '[') {
+      if (DI.PredId == 7 && !DI.PredInv)
+        O << "\t";
+    }
+    O << Txt;
+    return;
+  }
   unsigned N = MI->getNumOperands();
   if (N < 2)
     report_fatal_error("KGPU: malformed MC instruction (missing guard)", false);

@@ -7,10 +7,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "KGPUFixupKinds.h"
+#include "MCTargetDesc/KGPUInstCodec.h"
 #include "MCTargetDesc/KGPUMCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
+#include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCFixupKindInfo.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -82,12 +84,16 @@ void KGPUAsmBackend::applyFixup(const MCAssembler &Asm, const MCFixup &Fixup,
     Width = 8;
     break;
   case KGPU::FIXUP_KGPU_PCREL24: {
-    // Only patch bits [26:3] of the 64-bit little-endian instruction.
+    // MCAssembler has already computed Value = target_pc - fixup_pc in bytes,
+    // so do not subtract the PC again.  Convert to 8-byte instruction slots.
     uint64_t Cur = 0;
     for (unsigned I = 0; I != 8; ++I)
       Cur |= uint64_t(static_cast<uint8_t>(Data[Offset + I])) << (8 * I);
-    Cur &= ~(uint64_t(0xffffff) << 3);
-    Cur |= (Value & 0xffffff) << 3;
+    std::string Err;
+    if (!KGPU::applyPCRel24(Cur, static_cast<int64_t>(Value), Err)) {
+      Asm.getContext().reportError(Fixup.getLoc(), Err);
+      return;
+    }
     for (unsigned I = 0; I != 8; ++I)
       Data[Offset + I] = static_cast<char>((Cur >> (8 * I)) & 0xff);
     return;
