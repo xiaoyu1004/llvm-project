@@ -1352,7 +1352,7 @@ bool checkResourceAndStructure(const std::vector<SemInst> &Sem,
     if (S.Name == "UMMA") {
       int RowA = D.Imm24 & 0x7FF;
       int RowB = (D.Imm24 >> 11) & 0x7FF;
-      if (RowA > 511 || RowB > 511)
+      if (RowA > 2047 || RowB > 2047)
         return failVer(Err, "UMMA row tuple out of bounds");
     }
   }
