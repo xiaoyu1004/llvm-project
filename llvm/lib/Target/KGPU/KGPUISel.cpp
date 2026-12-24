@@ -937,6 +937,22 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     Values[CI] = ValueRef{D, false, Register(), false, 32};
     return;
   }
+  if (Name == "llvm.kgpu.read.smid") {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::S2R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addImm(0x06); // SR_SMID
+    addGuard(MIB);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.membar.gpu" || Name == "llvm.kgpu.membar.cta") {
+    MachineInstrBuilder MIB = startMI(KGPU::MEMBAR);
+    MIB.addImm(Name.ends_with(".gpu") ? 1 : 0);
+    MIB.addReg(KGPU::UPT);
+    MIB.addImm(0);
+    return;
+  }
   if (Name == "llvm.kgpu.read.ctaid.x" || Name == "llvm.kgpu.read.ctaid.y" ||
       Name == "llvm.kgpu.read.ctaid.z") {
     unsigned Sr =
@@ -1296,7 +1312,8 @@ void KGPUISel::emitCopyVirtToPhys(Register DstPhys, Register Src) {
 void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
                          const SmallVectorImpl<Register> &InWords,
                          SmallVectorImpl<Register> &OutWords, bool IsStore,
-                         bool SignedNarrow, unsigned Alignment) {
+                         bool SignedNarrow, unsigned Alignment,
+                         unsigned CacheBits) {
   AddrRef A = resolvePointer(Ptr);
   unsigned Chunk = 4;
   if (Bytes == 1)
@@ -1316,8 +1333,12 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
   while (Chunk > Bytes)
     Chunk >>= 1;
 
+  if (AS == 3 && CacheBits)
+    fail("cache policy is not supported on shared memory in kernel '" +
+         MF->getFunction().getName() + "'");
   Register BaseAddr = A.Base;
-  bool UseUniform32 = A.Uniform && AS == 1 && Bytes == 4 && Chunk == 4;
+  bool UseUniform32 =
+      A.Uniform && AS == 1 && Bytes == 4 && Chunk == 4 && CacheBits == 0;
   if (!UseUniform32) {
     if (A.Uniform) {
       BaseAddr = newGPR();
@@ -1450,7 +1471,8 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
         int64_t Off = A.Offset + static_cast<int64_t>(C * Chunk);
         unsigned Code = Chunk == 4 ? 4 : (Chunk == 8 ? 5 : 6);
         unsigned NRegs = Chunk / 4;
-        if (Chunk == 4 && AS == 1 && Bytes == 4 && A.Uniform) {
+        if (Chunk == 4 && AS == 1 && Bytes == 4 && A.Uniform &&
+            CacheBits == 0) {
           Register Idx = A.Index;
           int64_t IOff = Off;
           if (IOff % 4 != 0 || IOff < -256 || IOff > 252) {
@@ -1476,7 +1498,7 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
           continue;
         }
         SmallVector<Register, 4> W;
-        if (Chunk == 4 && AS == 1 && Bytes == 4) {
+        if (Chunk == 4 && AS == 1 && Bytes == 4 && CacheBits == 0) {
           Register Dst = newGPR();
           Register B;
           int64_t Imm;
@@ -1490,7 +1512,7 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
           W.push_back(Dst);
         } else {
           Register Dummy = newGPR();
-          W = EmitRawLoad(Dummy, Off, Code, NRegs);
+          W = EmitRawLoad(Dummy, Off, Code | CacheBits, NRegs);
         }
         for (Register R : W)
           OutWords.push_back(R);
@@ -1505,7 +1527,8 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
       unsigned Code = Chunk == 1 ? (UseSigned ? 1u : 0u)
                                  : (UseSigned ? 3u : 2u);
       Register Dst = newGPR();
-      SmallVector<Register, 4> W = EmitRawLoad(Dst, Off, Code, 1);
+      SmallVector<Register, 4> W =
+          EmitRawLoad(Dst, Off, Code | CacheBits, 1);
       Chunks.push_back(W[0]);
     }
     unsigned OutCount = (Bytes + 3) / 4;
@@ -1542,7 +1565,8 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
       SmallVector<Register, 4> W;
       for (unsigned J = 0; J < NRegs; ++J)
         W.push_back(WordAt(C * NRegs + J));
-      if (Chunk == 4 && AS == 1 && Bytes == 4 && A.Uniform) {
+      if (Chunk == 4 && AS == 1 && Bytes == 4 && A.Uniform &&
+          CacheBits == 0) {
         Register Idx = A.Index;
         int64_t IOff = Off;
         if (IOff % 4 != 0 || IOff < -256 || IOff > 252) {
@@ -1565,7 +1589,7 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
         addGuard(MIB);
         continue;
       }
-      if (Chunk == 4 && AS == 1 && Bytes == 4) {
+      if (Chunk == 4 && AS == 1 && Bytes == 4 && CacheBits == 0) {
         Register B;
         int64_t Imm;
         ChunkAddr(Off, B, Imm);
@@ -1578,7 +1602,7 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
         continue;
       }
       unsigned Code = Chunk == 4 ? 4 : (Chunk == 8 ? 5 : 6);
-      EmitRawStore(W, Off, Code, NRegs);
+      EmitRawStore(W, Off, Code | CacheBits, NRegs);
     }
     return;
   }
@@ -1591,14 +1615,29 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
     int64_t Off = A.Offset + static_cast<int64_t>(ByteOff);
     unsigned Code = Chunk == 1 ? 0u : 2u;
     SmallVector<Register, 1> W{Val};
-    EmitRawStore(W, Off, Code, 1);
+    EmitRawStore(W, Off, Code | CacheBits, 1);
   }
 }
 
 void KGPUISel::selectLoad(LoadInst *LI) {
-  if (LI->isVolatile() || LI->isAtomic())
-    fail("volatile or atomic load is not supported in C05 (kernel '" +
-         MF->getFunction().getName() + "')");
+  if (LI->isAtomic())
+    fail("atomic load is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  unsigned CacheBits = 0;
+  if (MDNode *MD = LI->getMetadata("kgpu.cache")) {
+    auto *S = MD->getNumOperands() == 1
+                  ? dyn_cast<MDString>(MD->getOperand(0))
+                  : nullptr;
+    if (!S || S->getString() != "cg")
+      fail("unsupported !kgpu.cache policy on load in kernel '" +
+           MF->getFunction().getName() + "'");
+    CacheBits |= 8;
+  }
+  if (LI->isVolatile())
+    CacheBits |= 8;
+  if (LI->getPointerAddressSpace() == 3 && CacheBits)
+    fail("cache policy is not supported on shared memory in kernel '" +
+         MF->getFunction().getName() + "'");
   Type *Ty = LI->getType();
   if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
     unsigned N = VT->getNumElements();
@@ -1614,7 +1653,7 @@ void KGPUISel::selectLoad(LoadInst *LI) {
     SmallVector<Register, 4> Words;
     SmallVector<Register, 4> DummyIn;
     emitMemOp(LI->getPointerOperand(), AS, N * 4, DummyIn, Words, false, false,
-              LI->getAlign().value());
+              LI->getAlign().value(), CacheBits);
     VecComponents[LI] = Words;
     Values[LI] = ValueRef{Words[0], false, Words.size() > 1 ? Words[1] : Register(),
                           Words.size() == 2, N * 32};
@@ -1649,7 +1688,7 @@ void KGPUISel::selectLoad(LoadInst *LI) {
   SmallVector<Register, 4> Words;
   SmallVector<Register, 4> DummyIn;
   emitMemOp(LI->getPointerOperand(), AS, Bytes, DummyIn, Words, false,
-            SignedNarrow, LI->getAlign().value());
+            SignedNarrow, LI->getAlign().value(), CacheBits);
   if (Bits == 64) {
     Values[LI] = ValueRef{Words[0], false, Words[1], true, 64};
   } else {
@@ -1658,9 +1697,24 @@ void KGPUISel::selectLoad(LoadInst *LI) {
 }
 
 void KGPUISel::selectStore(StoreInst *SI) {
-  if (SI->isVolatile() || SI->isAtomic())
-    fail("volatile or atomic store is not supported in C05 (kernel '" +
-         MF->getFunction().getName() + "')");
+  if (SI->isAtomic())
+    fail("atomic store is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  unsigned CacheBits = 0;
+  if (MDNode *MD = SI->getMetadata("kgpu.cache")) {
+    auto *S = MD->getNumOperands() == 1
+                  ? dyn_cast<MDString>(MD->getOperand(0))
+                  : nullptr;
+    if (!S || S->getString() != "wt")
+      fail("unsupported !kgpu.cache policy on store in kernel '" +
+           MF->getFunction().getName() + "'");
+    CacheBits |= 8;
+  }
+  if (SI->isVolatile())
+    CacheBits |= 8;
+  if (SI->getPointerAddressSpace() == 3 && CacheBits)
+    fail("cache policy is not supported on shared memory in kernel '" +
+         MF->getFunction().getName() + "'");
   Value *Val = SI->getValueOperand();
   Type *Ty = Val->getType();
   unsigned AS = SI->getPointerAddressSpace();
@@ -1681,7 +1735,7 @@ void KGPUISel::selectStore(StoreInst *SI) {
            MF->getFunction().getName() + "'");
     SmallVector<Register, 4> DummyOut;
     emitMemOp(SI->getPointerOperand(), AS, N * 4, Words, DummyOut, true, false,
-              SI->getAlign().value());
+              SI->getAlign().value(), CacheBits);
     return;
   }
   if (!(Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) ||
@@ -1707,7 +1761,91 @@ void KGPUISel::selectStore(StoreInst *SI) {
   }
   SmallVector<Register, 4> DummyOut;
   emitMemOp(SI->getPointerOperand(), AS, Bytes, Words, DummyOut, true, false,
-            SI->getAlign().value());
+            SI->getAlign().value(), CacheBits);
+}
+
+void KGPUISel::selectAtomicRMW(AtomicRMWInst *RMW) {
+  if (RMW->isVolatile())
+    fail("volatile atomicrmw is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  if (RMW->getPointerAddressSpace() != 1)
+    fail("atomicrmw is only supported on global AS1 in kernel '" +
+         MF->getFunction().getName() + "'");
+  if (RMW->getAlign().value() < 4)
+    fail("atomicrmw requires 4-byte alignment in kernel '" +
+         MF->getFunction().getName() + "'");
+  AtomicRMWInst::BinOp Op = RMW->getOperation();
+  Type *Ty = RMW->getValOperand()->getType();
+  unsigned Opc;
+  if (Ty->isIntegerTy(32)) {
+    switch (Op) {
+    case AtomicRMWInst::Add: Opc = 0; break;
+    case AtomicRMWInst::Min: Opc = 2; break;
+    case AtomicRMWInst::Max: Opc = 3; break;
+    case AtomicRMWInst::UMin: Opc = 4; break;
+    case AtomicRMWInst::UMax: Opc = 5; break;
+    case AtomicRMWInst::Xchg: Opc = 6; break;
+    default:
+      fail("unsupported atomicrmw operation in kernel '" +
+           MF->getFunction().getName() + "'");
+      return;
+    }
+  } else if (Ty->isFloatTy()) {
+    if (Op == AtomicRMWInst::FAdd)
+      Opc = 1;
+    else if (Op == AtomicRMWInst::Xchg)
+      Opc = 6;
+    else {
+      fail("unsupported f32 atomicrmw operation in kernel '" +
+           MF->getFunction().getName() + "'");
+      return;
+    }
+  } else {
+    fail("unsupported atomicrmw type in kernel '" +
+         MF->getFunction().getName() + "'");
+    return;
+  }
+
+  AddrRef A = resolvePointer(RMW->getPointerOperand());
+  Register Addr;
+  if (A.Base == KGPU::RZ && !A.Index) {
+    Addr = A.Offset ? materializeConst(static_cast<uint32_t>(A.Offset))
+                    : materializeConst(0);
+  } else {
+    Addr = A.Base;
+    if (A.Uniform) {
+      Register G = newGPR();
+      MachineInstrBuilder U = startMI(KGPU::UR2R);
+      U.addReg(G, RegState::Define);
+      U.addReg(A.Base);
+      addGuard(U);
+      Addr = G;
+    }
+    if (A.Index) {
+      Register Sum = newGPR();
+      MachineInstrBuilder B = startMI(KGPU::IADD3_R);
+      B.addReg(Sum, RegState::Define);
+      B.addReg(Addr);
+      B.addReg(A.Index);
+      B.addReg(KGPU::RZ);
+      B.addImm(0);
+      addGuard(B);
+      Addr = Sum;
+    }
+    if (A.Offset != 0)
+      Addr = addConstantOffset(Addr, A.Offset);
+  }
+
+  ValueRef VV = getVal32(RMW->getValOperand(), false);
+  Register ValR = asGPRVal(VV);
+  Register Dst = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::ATOM_RMW);
+  MIB.addReg(Dst, RegState::Define);
+  MIB.addReg(Addr);
+  MIB.addReg(ValR);
+  MIB.addImm(Opc);
+  addGuard(MIB);
+  Values[RMW] = ValueRef{Dst, false, Register(), false, 32};
 }
 
 bool KGPUISel::getVectorComponents(Value *V, SmallVectorImpl<Register> &Out) {
@@ -3893,6 +4031,15 @@ void KGPUISel::selectInstruction(Instruction &I) {
     selectStore(SI);
     return;
   }
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+    selectAtomicRMW(RMW);
+    return;
+  }
+  if (isa<AtomicCmpXchgInst>(&I))
+    fail("cmpxchg is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  if (isa<FenceInst>(&I))
+    fail("unlowered fence in kernel '" + MF->getFunction().getName() + "'");
   if (auto *EE = dyn_cast<ExtractElementInst>(&I)) {
     selectExtractElement(EE);
     return;

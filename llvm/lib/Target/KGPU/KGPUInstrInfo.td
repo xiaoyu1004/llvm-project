@@ -271,3 +271,23 @@ def BAR_SYNC : KGPUI16Format<(outs),
                              "bar.sync", 0x3F> {
   let hasSideEffects = 1;
 }
+
+// ATOM (opcode 0x39), R: dst/old = atomic op([addr], val). Raw printer emits
+// ATOM.<op> dst, addr, val, !URZ.
+def ATOM_RMW : KGPURFormat<(outs GPR32:$dst),
+                           (ins GPR32:$addr, GPR32:$val, i32imm:$op,
+                                PRED:$guard, i32imm:$guardinv),
+                           "atom.rmw", 0x39> {
+  let mayLoad = 1;
+  let mayStore = 1;
+  let hasSideEffects = 1;
+}
+
+// MEMBAR (opcode 0x3C), I16: scope=0 CTA, scope=1 GPU.
+def MEMBAR : KGPUI16Format<(outs),
+                           (ins i32imm:$scope, UPRED:$guard, i32imm:$guardinv),
+                           "membar", 0x3C> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+  let mayStore = 1;
+}

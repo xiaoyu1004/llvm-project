@@ -35,6 +35,12 @@ struct KGPUInferAddressSpacesPass
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
+struct KGPULowerAtomicsAndFencesPass
+    : PassInfoMixin<KGPULowerAtomicsAndFencesPass> {
+  static bool isRequired() { return true; }
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+};
+
 struct KGPULowerKernelArgsPass : PassInfoMixin<KGPULowerKernelArgsPass> {
   static bool isRequired() { return true; }
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
@@ -65,6 +71,7 @@ ModulePass *createKGPUVerifyInputLegacyPass();
 ModulePass *createKGPUPrepareDeviceLibLegacyPass();
 ModulePass *createKGPUProtectFPLegacyPass();
 ModulePass *createKGPUInferAddressSpacesLegacyPass();
+ModulePass *createKGPULowerAtomicsAndFencesLegacyPass();
 ModulePass *createKGPULowerKernelArgsLegacyPass();
 ModulePass *createKGPUVerifyIRLegacyPass();
 ModulePass *createKGPUUniformityAnalysisLegacyPass();

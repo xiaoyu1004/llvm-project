@@ -173,6 +173,8 @@ void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
       case KGPU::SHFL_UP:
       case KGPU::SHFL_DN:
       case KGPU::BAR_SYNC:
+      case KGPU::ATOM_RMW:
+      case KGPU::MEMBAR:
         break;
       default:
         report_fatal_error("KGPU: unexpected instruction opcode " +
@@ -394,7 +396,7 @@ void KGPUAsmPrinter::emitRawBranchOrVote(const MachineInstr *MI) {
 }
 
 static const char *kgpuSizeSuffix(int64_t Size) {
-  switch (Size) {
+  switch (Size & 7) {
   case 0: return "U8";
   case 1: return "S8";
   case 2: return "U16";
@@ -433,6 +435,8 @@ void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
       const char *M = IsLoad ? (IsShared ? "LDS" : "LDG")
                              : (IsShared ? "STS" : "STG");
       S += M;
+      if (!IsShared && (Size & 8))
+        S += IsLoad ? ".CG" : ".WT";
       S += ".";
       S += kgpuSizeSuffix(Size);
       S += IsLoad ? " R120, [" : " R120, [";
@@ -446,7 +450,10 @@ void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
         Register Guard = MI->getOperand(4).getReg();
         int64_t Inv = MI->getOperand(5).getImm();
         S += PrintGuard(Guard, Inv);
-        S += IsShared ? "LDS." : "LDG.";
+        S += IsShared ? "LDS" : "LDG";
+        if (!IsShared && (Size & 8))
+          S += ".CG";
+        S += ".";
         S += kgpuSizeSuffix(Size);
         S += " " + regName(Dst) + ", [" + regName(Base) + " + " +
              std::to_string(Off) + "]";
@@ -458,7 +465,10 @@ void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
         Register Guard = MI->getOperand(4).getReg();
         int64_t Inv = MI->getOperand(5).getImm();
         S += PrintGuard(Guard, Inv);
-        S += IsShared ? "STS." : "STG.";
+        S += IsShared ? "STS" : "STG";
+        if (!IsShared && (Size & 8))
+          S += ".WT";
+        S += ".";
         S += kgpuSizeSuffix(Size);
         S += " " + regName(Data) + ", [" + regName(Base) + " + " +
              std::to_string(Off) + "]";
@@ -504,10 +514,43 @@ void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
     int64_t Imm = MI->getOperand(0).getImm();
     Register Guard = MI->getOperand(1).getReg();
     int64_t Inv = MI->getOperand(2).getImm();
-    std::string S = "	";
+    std::string S = "\t";
     S += PrintGuard(Guard, Inv);
     S += "BAR.SYNC " + std::to_string(Imm & 7) + ", " +
          std::to_string((Imm >> 7) & 0xF);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::ATOM_RMW) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register Addr = MI->getOperand(1).getReg();
+    Register Val = MI->getOperand(2).getReg();
+    int64_t Opc = MI->getOperand(3).getImm();
+    Register Guard = MI->getOperand(4).getReg();
+    int64_t Inv = MI->getOperand(5).getImm();
+    static const char *Names[] = {"ADD.I32", "ADD.F32", "MIN.S32",
+                                  "MAX.S32", "MIN.U32", "MAX.U32",
+                                  "EXCH"};
+    if (Opc < 0 || Opc > 6)
+      report_fatal_error("KGPU: invalid ATOM opcode in raw printer", false);
+    std::string S = "	";
+    if (!(Guard == KGPU::PT && !Inv))
+      S += std::string(Inv ? "@!" : "@") + regName(Guard) + " ";
+    S += "ATOM.";
+    S += Names[Opc];
+    S += " " + regName(Dst) + ", " + regName(Addr) + ", " + regName(Val) +
+         ", !URZ";
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::MEMBAR) {
+    int64_t Scope = MI->getOperand(0).getImm();
+    Register Guard = MI->getOperand(1).getReg();
+    int64_t Inv = MI->getOperand(2).getImm();
+    std::string S = "	";
+    if (!(Guard == KGPU::UPT && !Inv))
+      S += std::string(Inv ? "@!" : "@") + regName(Guard) + " ";
+    S += Scope ? "MEMBAR.GPU" : "MEMBAR.CTA";
     writeLine(S);
     return;
   }
@@ -538,6 +581,8 @@ void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   case KGPU::SHFL_UP:
   case KGPU::SHFL_DN:
   case KGPU::BAR_SYNC:
+  case KGPU::ATOM_RMW:
+  case KGPU::MEMBAR:
     emitRawC09(MI);
     return;
   default:

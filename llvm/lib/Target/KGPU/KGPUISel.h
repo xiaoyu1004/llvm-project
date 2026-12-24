@@ -113,6 +113,7 @@ private:
   void selectCast(CastInst *CI);
   void selectLoad(LoadInst *LI);
   void selectStore(StoreInst *SI);
+  void selectAtomicRMW(AtomicRMWInst *RMW);
   void computeSharedLayout(Module &M);
   bool resolveConstPtr(Value *V, Register &Base, int64_t &Off);
   void selectExtractElement(ExtractElementInst *EE);
@@ -128,7 +129,8 @@ private:
   void emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
                  const SmallVectorImpl<Register> &InWords,
                  SmallVectorImpl<Register> &OutWords, bool IsStore,
-                 bool SignedNarrow, unsigned Alignment);
+                 bool SignedNarrow, unsigned Alignment,
+                 unsigned CacheBits = 0);
   void selectInstruction(Instruction &I);
   void selectBlock(BasicBlock &BB);
   void emitComparePredicate(ICmpInst *Cmp, bool Uniform);

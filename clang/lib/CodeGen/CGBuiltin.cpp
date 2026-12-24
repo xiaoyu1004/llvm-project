@@ -21541,6 +21541,9 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
   case KGPU::BI__builtin_kgpu_read_nctaid_z:
     ID = llvm::Intrinsic::kgpu_read_nctaid_z;
     break;
+  case KGPU::BI__builtin_kgpu_read_smid:
+    ID = llvm::Intrinsic::kgpu_read_smid;
+    break;
   case KGPU::BI__builtin_kgpu_sync_threads: {
     llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_barrier);
     return Builder.CreateCall(Fn);
@@ -21570,6 +21573,96 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
     if (BuiltinID == KGPU::BI__builtin_kgpu_vote_ballot)
       return Call;
     return Builder.CreateIntCast(Call, Builder.getInt32Ty(), false);
+  }
+  case KGPU::BI__builtin_kgpu_membar_gpu: {
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_membar_gpu);
+    return Builder.CreateCall(Fn);
+  }
+  case KGPU::BI__builtin_kgpu_membar_cta: {
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_membar_cta);
+    return Builder.CreateCall(Fn);
+  }
+  case KGPU::BI__builtin_kgpu_ldcg_u32: {
+    llvm::Value *Ptr = EmitScalarExpr(E->getArg(0));
+    llvm::LoadInst *Load = Builder.CreateAlignedLoad(
+        Builder.getInt32Ty(), Ptr, llvm::Align(4));
+    llvm::LLVMContext &Ctx = CGM.getLLVMContext();
+    Load->setMetadata(
+        "kgpu.cache",
+        llvm::MDNode::get(Ctx, llvm::MDString::get(Ctx, "cg")));
+    Load->setVolatile(true);
+    return Load;
+  }
+  case KGPU::BI__builtin_kgpu_stcg_u32:
+  case KGPU::BI__builtin_kgpu_stwt_u32: {
+    llvm::Value *Ptr = EmitScalarExpr(E->getArg(0));
+    llvm::Value *Val = EmitScalarExpr(E->getArg(1));
+    Val = Builder.CreateIntCast(Val, Builder.getInt32Ty(), false);
+    llvm::StoreInst *Store =
+        Builder.CreateAlignedStore(Val, Ptr, llvm::Align(4));
+    llvm::LLVMContext &Ctx = CGM.getLLVMContext();
+    const char *Policy =
+        BuiltinID == KGPU::BI__builtin_kgpu_stcg_u32 ? "cg" : "wt";
+    Store->setMetadata("kgpu.cache",
+                       llvm::MDNode::get(Ctx, llvm::MDString::get(Ctx, Policy)));
+    Store->setVolatile(true);
+    return Store;
+  }
+  case KGPU::BI__builtin_kgpu_atomic_i32:
+  case KGPU::BI__builtin_kgpu_atomic_f32: {
+    bool IsF32 = BuiltinID == KGPU::BI__builtin_kgpu_atomic_f32;
+    llvm::Value *Ptr = EmitScalarExpr(E->getArg(0));
+    llvm::Value *Val = EmitScalarExpr(E->getArg(1));
+    if (!IsF32)
+      Val = Builder.CreateIntCast(Val, Builder.getInt32Ty(), false);
+    int64_t Op = E->getArg(2)
+                     ->EvaluateKnownConstInt(getContext())
+                     .getSExtValue();
+    int64_t Order = E->getArg(3)
+                        ->EvaluateKnownConstInt(getContext())
+                        .getSExtValue();
+    int64_t Scope = E->getArg(4)
+                        ->EvaluateKnownConstInt(getContext())
+                        .getSExtValue();
+    auto Unsupported = [&](const char *Msg) -> llvm::Value * {
+      CGM.ErrorUnsupported(E, Msg);
+      return llvm::UndefValue::get(ConvertType(E->getType()));
+    };
+    if (Scope != 0)
+      return Unsupported("non-GPU-scope atomic");
+    llvm::AtomicRMWInst::BinOp BinOp;
+    if (IsF32) {
+      if (Op == 1)
+        BinOp = llvm::AtomicRMWInst::FAdd;
+      else if (Op == 6)
+        BinOp = llvm::AtomicRMWInst::Xchg;
+      else
+        return Unsupported("unsupported f32 atomic operation");
+    } else {
+      switch (Op) {
+      case 0: BinOp = llvm::AtomicRMWInst::Add; break;
+      case 2: BinOp = llvm::AtomicRMWInst::Min; break;
+      case 3: BinOp = llvm::AtomicRMWInst::Max; break;
+      case 4: BinOp = llvm::AtomicRMWInst::UMin; break;
+      case 5: BinOp = llvm::AtomicRMWInst::UMax; break;
+      case 6: BinOp = llvm::AtomicRMWInst::Xchg; break;
+      default: return Unsupported("unsupported i32 atomic operation");
+      }
+    }
+    llvm::AtomicOrdering AO;
+    switch (Order) {
+    case 0: AO = llvm::AtomicOrdering::Monotonic; break;
+    case 1: AO = llvm::AtomicOrdering::Acquire; break;
+    case 2: AO = llvm::AtomicOrdering::Release; break;
+    case 3: AO = llvm::AtomicOrdering::AcquireRelease; break;
+    default: return Unsupported("unsupported atomic ordering");
+    }
+    llvm::SyncScope::ID SSID =
+        CGM.getLLVMContext().getOrInsertSyncScopeID("agent");
+    auto *RMW = new llvm::AtomicRMWInst(BinOp, Ptr, Val, llvm::Align(4), AO,
+                                        SSID);
+    Builder.Insert(RMW);
+    return RMW;
   }
   case KGPU::BI__builtin_kgpu_shfl_i32:
   case KGPU::BI__builtin_kgpu_shfl_i64: {

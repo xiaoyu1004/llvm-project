@@ -37,6 +37,7 @@ public:
     addPass(createKGPUPrepareDeviceLibLegacyPass());
     addPass(createKGPUProtectFPLegacyPass());
     addPass(createKGPUInferAddressSpacesLegacyPass());
+    addPass(createKGPULowerAtomicsAndFencesLegacyPass());
     addPass(createKGPULowerKernelArgsLegacyPass());
     addPass(createLowerSwitchPass());
     addPass(createKGPUUniformityAnalysisLegacyPass());
@@ -136,6 +137,10 @@ void KGPUTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         }
         if (Name == "kgpu-infer-address-spaces") {
           MPM.addPass(KGPUInferAddressSpacesPass());
+          return true;
+        }
+        if (Name == "kgpu-lower-atomics-and-fences") {
+          MPM.addPass(KGPULowerAtomicsAndFencesPass());
           return true;
         }
         if (Name == "kgpu-lower-kernel-args") {

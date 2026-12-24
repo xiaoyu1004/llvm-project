@@ -1972,6 +1972,242 @@ PreservedAnalyses KGPUInferAddressSpacesPass::run(Module &M,
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
+static bool normalizeAllocaBitcastAccesses(Module &M) {
+  bool Changed = false;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<AllocaInst *, 16> Allocas;
+    for (Instruction &I : instructions(F))
+      if (auto *AI = dyn_cast<AllocaInst>(&I))
+        Allocas.push_back(AI);
+    for (AllocaInst *AI : Allocas) {
+      Type *AT = AI->getAllocatedType();
+      if (!AT->isSized())
+        continue;
+      unsigned Bits = M.getDataLayout().getTypeStoreSize(AT) * 8;
+      SmallVector<LoadInst *, 8> BadLoads;
+      SmallVector<StoreInst *, 8> BadStores;
+      for (User *U : AI->users()) {
+        if (auto *LI = dyn_cast<LoadInst>(U)) {
+          if (LI->getType() != AT &&
+              M.getDataLayout().getTypeStoreSize(LI->getType()) * 8 == Bits)
+            BadLoads.push_back(LI);
+        } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+          if (SI->getPointerOperand() == AI && SI->getValueOperand()->getType() != AT &&
+              M.getDataLayout().getTypeStoreSize(SI->getValueOperand()->getType()) * 8 == Bits)
+            BadStores.push_back(SI);
+        }
+      }
+      for (LoadInst *LI : BadLoads) {
+        IRBuilder<> B(LI);
+        LoadInst *NewL = B.CreateAlignedLoad(AT, AI, LI->getAlign(), LI->isVolatile());
+        NewL->copyMetadata(*LI);
+        Value *Cast = B.CreateBitCast(NewL, LI->getType());
+        LI->replaceAllUsesWith(Cast);
+        LI->eraseFromParent();
+        Changed = true;
+      }
+      for (StoreInst *SI : BadStores) {
+        IRBuilder<> B(SI);
+        Value *Cast = B.CreateBitCast(SI->getValueOperand(), AT);
+        StoreInst *NewS = B.CreateAlignedStore(Cast, AI, SI->getAlign(), SI->isVolatile());
+        NewS->copyMetadata(*SI);
+        SI->eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+  return Changed;
+}
+
+static bool runLowerAtomicsAndFences(Module &M) {
+  LLVMContext &Ctx = M.getContext();
+  bool Normalized = normalizeAllocaBitcastAccesses(M);
+  SyncScope::ID AgentID = Ctx.getOrInsertSyncScopeID("agent");
+  SyncScope::ID WorkgroupID = Ctx.getOrInsertSyncScopeID("workgroup");
+  Function *MembarGPU =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::kgpu_membar_gpu);
+  Function *MembarCTA =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::kgpu_membar_cta);
+  bool Changed = Normalized;
+
+  auto Fail = [&](Twine Msg) {
+    report_fatal_error("KGPU: " + Msg, false);
+    return false;
+  };
+
+  auto ScopeName = [&](SyncScope::ID ID) -> std::string {
+    if (ID == SyncScope::System)
+      return "system";
+    if (auto Name = Ctx.getSyncScopeName(ID))
+      return Name->str();
+    return "unknown";
+  };
+  auto IsSystemScope = [&](SyncScope::ID ID) -> bool {
+    return ID == SyncScope::System || ScopeName(ID) == "system";
+  };
+
+  auto CheckCachePolicy = [&](Instruction &I, bool IsLoad, unsigned AS) {
+    MDNode *MD = I.getMetadata("kgpu.cache");
+    std::string Policy;
+    if (MD) {
+      if (MD->getNumOperands() != 1 || !isa<MDString>(MD->getOperand(0))) {
+        Fail("malformed !kgpu.cache metadata");
+        return;
+      }
+      Policy = cast<MDString>(MD->getOperand(0))->getString().str();
+      if (Policy != "cg" && Policy != "wt") {
+        Fail("unsupported kgpu.cache policy '" + Twine(Policy) + "'");
+        return;
+      }
+      if (AS != 1) {
+        Fail("kgpu.cache policy is only supported on global AS1 memory");
+        return;
+      }
+      if (IsLoad && Policy != "cg") {
+        Fail("unsupported cache policy 'wt' on load");
+        return;
+      }
+      if (!IsLoad && Policy != "wt") {
+        Fail("unsupported cache policy 'cg' on store");
+        return;
+      }
+    }
+    (void)I;
+  };
+
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    for (BasicBlock &BB : F) {
+      for (auto It = BB.begin(); It != BB.end();) {
+        Instruction &I = *It++;
+        if (isa<AtomicCmpXchgInst>(&I))
+          return Fail("cmpxchg is not supported in function '" + F.getName() +
+                      "'");
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          if (LI->isAtomic())
+            return Fail("atomic load is not supported in function '" +
+                        F.getName() + "'; use atomicrmw or fence");
+          CheckCachePolicy(*LI, /*IsLoad=*/true, LI->getPointerAddressSpace());
+          if (LI->isVolatile() && LI->getPointerAddressSpace() != 1 &&
+              LI->getPointerAddressSpace() != 3)
+            return Fail("volatile load address space is not supported in "
+                        "function '" + F.getName() + "'");
+          continue;
+        }
+        if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (SI->isAtomic())
+            return Fail("atomic store is not supported in function '" +
+                        F.getName() + "'; use atomicrmw or fence");
+          CheckCachePolicy(*SI, /*IsLoad=*/false, SI->getPointerAddressSpace());
+          if (SI->isVolatile() && SI->getPointerAddressSpace() != 1 &&
+              SI->getPointerAddressSpace() != 3)
+            return Fail("volatile store address space is not supported in "
+                        "function '" + F.getName() + "'");
+          continue;
+        }
+        if (auto *Fence = dyn_cast<FenceInst>(&I)) {
+          SyncScope::ID SSID = Fence->getSyncScopeID();
+          if (IsSystemScope(SSID))
+            return Fail("system-scope fence is not supported in function '" +
+                        F.getName() + "'");
+          if (SSID != AgentID && SSID != WorkgroupID)
+            return Fail("unsupported fence scope '" + Twine(ScopeName(SSID)) +
+                        "' in function '" + F.getName() + "'");
+          AtomicOrdering Ord = Fence->getOrdering();
+          if (Ord == AtomicOrdering::SequentiallyConsistent)
+            return Fail("seq_cst fence is not supported in function '" +
+                        F.getName() + "'");
+          if (Ord != AtomicOrdering::Acquire &&
+              Ord != AtomicOrdering::Release &&
+              Ord != AtomicOrdering::AcquireRelease)
+            return Fail("unsupported fence ordering in function '" +
+                        F.getName() + "'");
+          Function *Membar = SSID == AgentID ? MembarGPU : MembarCTA;
+          IRBuilder<> FB(Fence);
+          FB.CreateCall(Membar);
+          Fence->eraseFromParent();
+          Changed = true;
+          continue;
+        }
+        auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+        if (!RMW)
+          continue;
+        if (RMW->isVolatile())
+          return Fail("volatile atomicrmw is not supported in function '" +
+                      F.getName() + "'");
+        unsigned AS = RMW->getPointerAddressSpace();
+        if (AS == 3)
+          return Fail("shared-memory atomicrmw is not supported in function '" +
+                      F.getName() + "'");
+        if (AS != 1)
+          return Fail("atomicrmw requires global AS1 memory in function '" +
+                      F.getName() + "'");
+        if (RMW->getAlign().value() < 4)
+          return Fail("atomicrmw requires 4-byte alignment in function '" +
+                      F.getName() + "'");
+        SyncScope::ID SSID = RMW->getSyncScopeID();
+        if (IsSystemScope(SSID))
+          return Fail("system-scope atomicrmw is not supported in function '" +
+                      F.getName() + "'");
+        if (SSID != AgentID)
+          return Fail("unsupported atomicrmw scope '" + Twine(ScopeName(SSID)) +
+                      "' in function '" + F.getName() + "'");
+        AtomicOrdering Ord = RMW->getOrdering();
+        if (Ord == AtomicOrdering::SequentiallyConsistent)
+          return Fail("seq_cst atomicrmw is not supported in function '" +
+                      F.getName() + "'");
+        if (Ord != AtomicOrdering::Monotonic &&
+            Ord != AtomicOrdering::Acquire &&
+            Ord != AtomicOrdering::Release &&
+            Ord != AtomicOrdering::AcquireRelease)
+          return Fail("unsupported atomicrmw ordering in function '" +
+                      F.getName() + "'");
+        Type *Ty = RMW->getValOperand()->getType();
+        AtomicRMWInst::BinOp Op = RMW->getOperation();
+        bool Ok = false;
+        if (Ty->isIntegerTy(32))
+          Ok = Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Min ||
+               Op == AtomicRMWInst::Max || Op == AtomicRMWInst::UMin ||
+               Op == AtomicRMWInst::UMax || Op == AtomicRMWInst::Xchg;
+        else if (Ty->isFloatTy())
+          Ok = Op == AtomicRMWInst::FAdd || Op == AtomicRMWInst::Xchg;
+        if (!Ok)
+          return Fail("unsupported atomicrmw operation '" +
+                      Twine(AtomicRMWInst::getOperationName(Op)) + "' in "
+                      "function '" + F.getName() + "'");
+        bool NeedBefore = Ord == AtomicOrdering::Release ||
+                          Ord == AtomicOrdering::AcquireRelease;
+        bool NeedAfter = Ord == AtomicOrdering::Acquire ||
+                         Ord == AtomicOrdering::AcquireRelease;
+        if (NeedBefore) {
+          IRBuilder<> B(RMW);
+          B.CreateCall(MembarGPU);
+          Changed = true;
+        }
+        if (NeedAfter) {
+          IRBuilder<> B(RMW->getNextNode());
+          B.CreateCall(MembarGPU);
+          Changed = true;
+        }
+        if (Ord != AtomicOrdering::Monotonic) {
+          RMW->setOrdering(AtomicOrdering::Monotonic);
+          Changed = true;
+        }
+      }
+    }
+  }
+  return Changed;
+}
+
+PreservedAnalyses KGPULowerAtomicsAndFencesPass::run(Module &M,
+                                                     ModuleAnalysisManager &) {
+  bool Changed = runLowerAtomicsAndFences(M);
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
 PreservedAnalyses KGPULowerKernelArgsPass::run(Module &M,
                                                ModuleAnalysisManager &) {
   bool Changed = runLowerKernelArgs(M);
@@ -2455,6 +2691,12 @@ bool KGPULegacyModulePass<KGPUInferAddressSpacesPass>::runOnModule(Module &M) {
 }
 
 template <>
+bool KGPULegacyModulePass<KGPULowerAtomicsAndFencesPass>::runOnModule(
+    Module &M) {
+  return runLowerAtomicsAndFences(M);
+}
+
+template <>
 bool KGPULegacyModulePass<KGPULowerKernelArgsPass>::runOnModule(Module &M) {
   return runLowerKernelArgs(M);
 }
@@ -2493,6 +2735,7 @@ char KGPUVerifyInputLegacyID = 0;
 char KGPUPrepareDeviceLibLegacyID = 0;
 char KGPUProtectFPLegacyID = 0;
 char KGPUInferAddressSpacesLegacyID = 0;
+char KGPULowerAtomicsAndFencesLegacyID = 0;
 char KGPULowerKernelArgsLegacyID = 0;
 char KGPUVerifyIRLegacyID = 0;
 char KGPUUniformityAnalysisLegacyID = 0;
@@ -2519,6 +2762,11 @@ ModulePass *createKGPUProtectFPLegacyPass() {
 ModulePass *createKGPUInferAddressSpacesLegacyPass() {
   return new KGPULegacyModulePass<KGPUInferAddressSpacesPass>(
       KGPUInferAddressSpacesLegacyID, "KGPU Infer Address Spaces");
+}
+
+ModulePass *createKGPULowerAtomicsAndFencesLegacyPass() {
+  return new KGPULegacyModulePass<KGPULowerAtomicsAndFencesPass>(
+      KGPULowerAtomicsAndFencesLegacyID, "KGPU Lower Atomics and Fences");
 }
 
 ModulePass *createKGPULowerKernelArgsLegacyPass() {
@@ -2551,6 +2799,7 @@ void addKGPUDevicePipeline(ModulePassManager &MPM, bool EnableOpt) {
   MPM.addPass(KGPUPrepareDeviceLibPass());
   MPM.addPass(KGPUProtectFPPass());
   MPM.addPass(KGPUInferAddressSpacesPass());
+  MPM.addPass(KGPULowerAtomicsAndFencesPass());
   MPM.addPass(KGPULowerKernelArgsPass());
   if (EnableOpt) {
     FunctionPassManager FPM;

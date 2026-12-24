@@ -32,4 +32,7 @@ let TargetPrefix = "kgpu" in {
   def int_kgpu_vote_all : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.vote.all">;
   def int_kgpu_vote_eq : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.vote.eq">;
   def int_kgpu_shfl_i32 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.shfl.i32">;
+  def int_kgpu_read_smid : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.smid">;
+  def int_kgpu_membar_cta : Intrinsic<[], [], [IntrHasSideEffects], "llvm.kgpu.membar.cta">;
+  def int_kgpu_membar_gpu : Intrinsic<[], [], [IntrHasSideEffects], "llvm.kgpu.membar.gpu">;
 }

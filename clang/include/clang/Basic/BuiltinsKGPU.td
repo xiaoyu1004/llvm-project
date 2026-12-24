@@ -30,6 +30,7 @@ let Attributes = [NoThrow, Const] in {
   def __builtin_kgpu_read_nctaid_x : KGPUBuiltin<"unsigned int()">;
   def __builtin_kgpu_read_nctaid_y : KGPUBuiltin<"unsigned int()">;
   def __builtin_kgpu_read_nctaid_z : KGPUBuiltin<"unsigned int()">;
+  def __builtin_kgpu_read_smid : KGPUBuiltin<"unsigned int()">;
   def __builtin_kgpu_prmt : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
   def __builtin_kgpu_dp4a_s8 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
   def __builtin_kgpu_dp4a_u8s8 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
@@ -46,4 +47,11 @@ let Attributes = [NoThrow] in {
   def __builtin_kgpu_vote_eq : KGPUBuiltin<"int(unsigned int, int)">;
   def __builtin_kgpu_shfl_i32 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, int, unsigned int, unsigned int)">;
   def __builtin_kgpu_shfl_i64 : KGPUBuiltin<"unsigned long long int(unsigned int, unsigned long long int, int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_atomic_i32 : KGPUBuiltin<"int(void *, unsigned int, _Constant int, _Constant int, _Constant int)">;
+  def __builtin_kgpu_atomic_f32 : KGPUBuiltin<"float(void *, float, _Constant int, _Constant int, _Constant int)">;
+  def __builtin_kgpu_membar_gpu : KGPUBuiltin<"void()">;
+  def __builtin_kgpu_membar_cta : KGPUBuiltin<"void()">;
+  def __builtin_kgpu_ldcg_u32 : KGPUBuiltin<"unsigned int(void const *)">;
+  def __builtin_kgpu_stcg_u32 : KGPUBuiltin<"void(void *, unsigned int)">;
+  def __builtin_kgpu_stwt_u32 : KGPUBuiltin<"void(void *, unsigned int)">;
 }
