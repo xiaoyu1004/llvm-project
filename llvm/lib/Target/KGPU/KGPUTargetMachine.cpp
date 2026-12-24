@@ -9,6 +9,7 @@
 #include "KGPUTargetMachine.h"
 #include "KGPUISel.h"
 #include "KGPUIRPasses.h"
+#include "KGPUTargetTransformInfo.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -104,7 +105,7 @@ bool KGPUTargetMachine::addPassesToEmitFile(
 
 TargetTransformInfo
 KGPUTargetMachine::getTargetTransformInfo(const Function &F) const {
-  return TargetTransformInfo(F.getDataLayout());
+  return TargetTransformInfo(KGPUTTIImpl(this, F));
 }
 
 TargetPassConfig *KGPUTargetMachine::createPassConfig(PassManagerBase &PM) {
@@ -144,7 +145,8 @@ void KGPUTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
           addKGPUDevicePipeline(MPM, /*EnableOpt=*/false);
           return true;
         }
-        if (Name == "kgpu-device-pipeline-o2") {
+        if (Name == "kgpu-device-pipeline-o2" ||
+            Name == "kgpu-device-pipeline-o3") {
           addKGPUDevicePipeline(MPM, /*EnableOpt=*/true);
           return true;
         }

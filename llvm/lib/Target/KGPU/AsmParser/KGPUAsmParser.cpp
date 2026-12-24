@@ -276,7 +276,7 @@ bool KGPUAsmParser::parseMem(MemOp &M) {
 bool KGPUAsmParser::parseActualInstruction(StringRef Name, SMLoc Loc,
                                            MCRegister Guard,
                                            int64_t GuardInv) {
-  SmallVector<StringRef, 6> Parts;
+  SmallVector<StringRef, 7> Parts;
   Name.split(Parts, '.', -1, /*KeepEmpty=*/false);
   if (Parts.empty()) {
     ParseError = true;
@@ -285,13 +285,28 @@ bool KGPUAsmParser::parseActualInstruction(StringRef Name, SMLoc Loc,
   }
   std::string BaseOwned = Parts[0].upper();
   StringRef Base = BaseOwned;
-  SmallVector<std::string, 5> Mods;
+  SmallVector<std::string, 6> Mods;
   for (unsigned I = 1; I < Parts.size(); ++I)
     Mods.push_back(Parts[I].upper());
+
   auto HasMod = [&](StringRef M) {
     for (const std::string &S : Mods)
       if (StringRef(S) == M)
         return true;
+    return false;
+  };
+  auto HasMods = [&](std::initializer_list<StringRef> Run) {
+    SmallVector<StringRef, 4> W(Run.begin(), Run.end());
+    if (W.size() > Mods.size())
+      return false;
+    for (unsigned I = 0; I + W.size() <= Mods.size(); ++I) {
+      bool Match = true;
+      for (unsigned J = 0; J != W.size(); ++J)
+        if (StringRef(Mods[I + J]) != W[J])
+          Match = false;
+      if (Match)
+        return true;
+    }
     return false;
   };
   auto IsUR = [&](MCRegister R) {
@@ -300,200 +315,725 @@ bool KGPUAsmParser::parseActualInstruction(StringRef Name, SMLoc Loc,
   auto IsGPR = [&](MCRegister R) {
     return MRI->getRegClass(KGPU::GPR32RegClassID).contains(R);
   };
-  auto IsPRED = [&](MCRegister R) {
+  auto IsPred = [&](MCRegister R) {
     return MRI->getRegClass(KGPU::PREDRegClassID).contains(R);
   };
+  auto IsUPred = [&](MCRegister R) {
+    return MRI->getRegClass(KGPU::UPREDRegClassID).contains(R);
+  };
 
-  Pending.clear();
+  auto ParseRegOp = [&](MCRegister &R, bool &Neg) -> bool {
+    Neg = false;
+    if (Parser.getTok().is(AsmToken::Exclaim) ||
+        Parser.getTok().is(AsmToken::Minus)) {
+      Neg = true;
+      Parser.Lex();
+    }
+    if (Parser.getTok().is(AsmToken::Pipe)) {
+      Parser.Lex();
+      if (Parser.getTok().isNot(AsmToken::Identifier) ||
+          !lookupReg(Parser.getTok().getString(), R))
+        return false;
+      Parser.Lex();
+      if (Parser.getTok().isNot(AsmToken::Pipe))
+        return false;
+      Parser.Lex();
+      return true;
+    }
+    if (Parser.getTok().isNot(AsmToken::Identifier))
+      return false;
+    if (!lookupReg(Parser.getTok().getString(), R))
+      return false;
+    Parser.Lex();
+    return true;
+  };
+  auto ParseReg = [&](MCRegister &R) -> bool {
+    bool Neg = false;
+    return ParseRegOp(R, Neg) && !Neg;
+  };
+  auto ParseVec = [&](MCRegister &R, bool &Neg) -> bool {
+    return ParseRegOp(R, Neg) && IsGPR(R);
+  };
+  auto ParseVecPlain = [&](MCRegister &R) -> bool {
+    bool Neg = false;
+    return ParseRegOp(R, Neg) && IsGPR(R);
+  };
+  auto ParseURPlain = [&](MCRegister &R) -> bool {
+    bool Neg = false;
+    return ParseRegOp(R, Neg) && IsUR(R);
+  };
+  auto ParseUROp = [&](MCRegister &R, bool &Neg) -> bool {
+    return ParseRegOp(R, Neg) && IsUR(R);
+  };
+  auto ParsePredOp = [&](MCRegister &R, bool &Neg) -> bool {
+    return ParseRegOp(R, Neg) && IsPred(R);
+  };
+  auto ParseUPredOp = [&](MCRegister &R, bool &Neg) -> bool {
+    return ParseRegOp(R, Neg) && IsUPred(R);
+  };
+  auto ParseImmRange = [&](int64_t &V, int64_t Lo, int64_t Hi) -> bool {
+    if (!parseImm(V))
+      return false;
+    return V >= Lo && V <= Hi;
+  };
+
+  auto R = [&](MCRegister Reg) {
+    Pending.addOperand(MCOperand::createReg(Reg));
+  };
+  auto I = [&](int64_t V) {
+    Pending.addOperand(MCOperand::createImm(V));
+  };
+  auto Finish = [&]() {
+    Pending.addOperand(MCOperand::createReg(Guard));
+    Pending.addOperand(MCOperand::createImm(GuardInv));
+    PendingValid = true;
+    return true;
+  };
+
+  auto ApplyScale = [&](uint64_t &Sub, bool IsImm) {
+    for (const std::string &S : Mods) {
+      if (S == "X2")
+        Sub |= 1ULL << (IsImm ? 1 : 4);
+      else if (S == "X4")
+        Sub |= 2ULL << (IsImm ? 1 : 4);
+      else if (S == "X16")
+        Sub |= 3ULL << (IsImm ? 1 : 4);
+    }
+  };
+  auto ShiftMode = [&]() -> uint64_t {
+    if (HasMods({"SHR", "S32"}) || HasMods({"SHR_S"}))
+      return 2;
+    if (HasMods({"SHR", "U32"}) || HasMods({"SHR_U"}) || HasMod("SHR"))
+      return 1;
+    return 0;
+  };
+  auto CmpCode = [&]() -> uint64_t {
+    if (HasMod("LT")) return 0;
+    if (HasMod("LE")) return 1;
+    if (HasMod("EQ")) return 2;
+    if (HasMod("NE")) return 3;
+    if (HasMod("GT")) return 4;
+    if (HasMod("GE")) return 5;
+    if (HasMod("NUM")) return 6;
+    if (HasMod("NAN")) return 7;
+    return 2;
+  };
+  auto Unsigned = [&]() { return HasMod("U") || HasMod("U32"); };
+  auto CombCode = [&]() -> uint64_t {
+    if (HasMod("XOR")) return 2;
+    if (HasMod("OR")) return 1;
+    return 0;
+  };
+  auto ULopCode = [&]() -> uint64_t {
+    if (HasMods({"SHR", "U32"})) return 4;
+    if (HasMods({"SHR", "S32"})) return 5;
+    if (HasMod("SHL")) return 3;
+    if (HasMod("OR")) return 1;
+    if (HasMod("XOR")) return 2;
+    if (HasMod("UPOPC")) return 8;
+    if (HasMod("UFLO")) return 9;
+    if (HasMod("UCTZ")) return 10;
+    if (HasMod("UBREV")) return 11;
+    if (HasMod("AND")) return 0;
+    return 0;
+  };
+  auto MemHandler = [&](MCRegister &Dst, MCRegister &Base,
+                        std::optional<MCRegister> &Index, int64_t &Off) -> bool {
+    MemOp M;
+    if (!parseMem(M))
+      return false;
+    if (M.Index) {
+      Index = *M.Index;
+    }
+    Base = M.Base;
+    Off = M.Offset;
+    return true;
+  };
 
   if (Base == "NOP") {
-    if (!Mods.empty())
+    if (Parser.getTok().isNot(AsmToken::EndOfStatement))
       return false;
+    Pending.clear();
     Pending.setOpcode(KGPU::NOP);
-  } else if (Base == "EXIT") {
-    if (!Mods.empty())
+    return Finish();
+  }
+  if (Base == "EXIT") {
+    if (Parser.getTok().isNot(AsmToken::EndOfStatement))
       return false;
+    Pending.clear();
     Pending.setOpcode(KGPU::EXIT);
-  } else if (Base == "ULDC") {
+    return Finish();
+  }
+  if (Base == "ULDC") {
     MCRegister Dst, BaseR;
-    MemOp M;
-    if (!parseReg(Dst) || !IsUR(Dst) || !expectComma() || !parseMem(M))
-      return false;
-    BaseR = M.Base;
-    if (!IsUR(BaseR) || M.Index || M.Offset < 0 || M.Offset > 0x3ff)
-      return false;
+    std::optional<MCRegister> Index;
+    int64_t Off = 0;
+    Pending.clear();
     Pending.setOpcode(KGPU::ULDC);
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(BaseR));
-    Pending.addOperand(MCOperand::createImm(M.Offset));
-  } else if (Base == "S2R" || Base == "S2UR") {
+    if (!ParseURPlain(Dst) || !expectComma() ||
+        !MemHandler(Dst, BaseR, Index, Off) || Index || !IsUR(BaseR) ||
+        Off < 0 || Off > 1023)
+      return false;
+    R(Dst); R(BaseR); I(Off);
+    return Finish();
+  }
+  if (Base == "S2R" || Base == "S2UR") {
     MCRegister Dst;
     unsigned Sr = 0;
-    if (!parseReg(Dst) || !expectComma() || !parseSR(Sr))
+    Pending.clear();
+    bool Uniform = Base == "S2UR";
+    Pending.setOpcode(Uniform ? KGPU::S2UR : KGPU::S2R);
+    if (!(Uniform ? ParseURPlain(Dst) : ParseVecPlain(Dst)) ||
+        !expectComma() || !parseSR(Sr))
       return false;
-    if (Base == "S2R") {
-      if (!IsGPR(Dst))
-        return false;
-      Pending.setOpcode(KGPU::S2R);
-    } else {
-      if (!IsUR(Dst))
-        return false;
-      Pending.setOpcode(KGPU::S2UR);
-    }
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createImm(Sr));
-  } else if (Base == "UR2R" || Base == "R2UR") {
+    R(Dst); I(Sr);
+    return Finish();
+  }
+  if (Base == "UR2R") {
     MCRegister Dst, Src;
-    if (!parseReg(Dst) || !expectComma() || !parseReg(Src))
+    Pending.clear();
+    Pending.setOpcode(KGPU::UR2R);
+    if (!ParseVecPlain(Dst) || !expectComma() || !ParseURPlain(Src))
       return false;
-    if (Base == "UR2R") {
-      if (!IsGPR(Dst) || !IsUR(Src))
-        return false;
-      Pending.setOpcode(KGPU::UR2R);
-    } else {
-      if (!IsUR(Dst) || !IsGPR(Src))
-        return false;
-      Pending.setOpcode(KGPU::R2UR);
-    }
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(Src));
-  } else if (Base == "MOV" && HasMod("I")) {
+    R(Dst); R(Src);
+    return Finish();
+  }
+  if (Base == "R2UR") {
+    MCRegister Dst, Src;
+    Pending.clear();
+    Pending.setOpcode(KGPU::R2UR);
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseVecPlain(Src))
+      return false;
+    R(Dst); R(Src);
+    return Finish();
+  }
+  if (Base == "MOV" && HasMod("HI")) {
+    MCRegister Dst, Src;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::MOVHI);
+    if (!ParseVecPlain(Dst) || !expectComma() || !ParseVecPlain(Src) ||
+        !expectComma() || !ParseImmRange(Imm, 0, 0xffff))
+      return false;
+    R(Dst); R(Src); I(Imm & 0xffff);
+    return Finish();
+  }
+  if (Base == "MOV" && HasMod("I")) {
     MCRegister Dst;
     int64_t Imm = 0;
-    if (!parseReg(Dst) || !IsGPR(Dst) || !expectComma() || !parseImm(Imm))
+    Pending.clear();
+    bool Unsigned = HasMod("U") || HasMod("U24") || HasMod("ZEXT");
+    Pending.setOpcode(Unsigned ? KGPU::MOVIU : KGPU::MOVI);
+    if (!ParseVecPlain(Dst) || !expectComma() ||
+        !ParseImmRange(Imm, Unsigned ? 0 : -0x800000,
+                       Unsigned ? 0xffffff : 0x7fffff))
       return false;
-    bool ZExt = HasMod("U") || HasMod("U24") || HasMod("ZEXT");
-    Pending.setOpcode(ZExt ? KGPU::MOVIU : KGPU::MOVI);
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createImm(Imm & 0xffffff));
-  } else if (Base == "IADD3") {
-    MCRegister Dst, Ra, Rb, Rc;
-    if (!parseReg(Dst) || !IsGPR(Dst) || !expectComma() ||
-        !parseReg(Ra) || !IsGPR(Ra) || !expectComma() ||
-        !parseReg(Rb) || !IsGPR(Rb) || !expectComma() || !parseReg(Rc))
+    R(Dst); I(Imm & 0xffffff);
+    return Finish();
+  }
+  if (Base == "UMOV") {
+    MCRegister Dst;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::UMOVI);
+    if (!ParseURPlain(Dst) || !expectComma())
       return false;
-    if (IsUR(Rc)) {
-      Pending.setOpcode(KGPU::IADD3_UR);
-    } else if (IsGPR(Rc)) {
-      Pending.setOpcode(KGPU::IADD3_R);
+    bool Hi = HasMod("HI");
+    if (Hi) {
+      if (!ParseImmRange(Imm, 0, 0xffff))
+        return false;
+      R(Dst); I(Imm & 0xffffff); I(1);
     } else {
-      return false;
+      if (!ParseImmRange(Imm, -0x800000, 0x7fffff))
+        return false;
+      R(Dst); I(static_cast<int64_t>(Imm & 0xffffff)); I(0);
     }
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(Ra));
-    Pending.addOperand(MCOperand::createReg(Rb));
-    Pending.addOperand(MCOperand::createReg(Rc));
-  } else if (Base == "UIADD3" || Base == "UIMAD") {
-    if (!Mods.empty())
+    return Finish();
+  }
+  if (Base == "IADD3") {
+    MCRegister Dst, A, B, C;
+    bool ANeg = false, BNeg = false, CNeg = false;
+    Pending.clear();
+    if (!ParseVec(Dst, ANeg) || ANeg || !expectComma() ||
+        !ParseVec(A, ANeg) || !expectComma() || !ParseVec(B, BNeg) ||
+        !expectComma())
       return false;
-    MCRegister Dst, Ra, Rb, Rc;
-    if (!parseReg(Dst) || !IsUR(Dst) || !expectComma() ||
-        !parseReg(Ra) || !IsUR(Ra) || !expectComma() ||
-        !parseReg(Rb) || !IsUR(Rb) || !expectComma() ||
-        !parseReg(Rc) || !IsUR(Rc))
-      return false;
-    Pending.setOpcode(Base == "UIADD3" ? KGPU::UIADD3 : KGPU::UIMAD);
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(Ra));
-    Pending.addOperand(MCOperand::createReg(Rb));
-    Pending.addOperand(MCOperand::createReg(Rc));
-  } else if (Base == "SHF" && HasMod("I")) {
-    MCRegister Dst, Ra;
-    int64_t Shift = 0;
-    if (!parseReg(Dst) || !IsGPR(Dst) || !expectComma() ||
-        !parseReg(Ra) || !IsGPR(Ra) || !expectComma() ||
-        !parseImm(Shift) || Shift < 0 || Shift > 31)
-      return false;
-    int64_t Mode = 0;
-    if (HasMod("SHR")) {
-      if (HasMod("S32") || HasMod("SHR.S32"))
-        Mode = 2;
-      else
-        Mode = 1;
+    // Parse third operand; determine UR vs GPR.
+    bool CNegTmp = false;
+    MCRegister Ctmp;
+    {
+      if (Parser.getTok().is(AsmToken::Exclaim) ||
+          Parser.getTok().is(AsmToken::Minus)) {
+        CNegTmp = true;
+        Parser.Lex();
+      }
+      if (Parser.getTok().isNot(AsmToken::Identifier) ||
+          !lookupReg(Parser.getTok().getString(), Ctmp))
+        return false;
+      Parser.Lex();
     }
+    bool IsCUR = IsUR(Ctmp);
+    if (!IsCUR && !IsGPR(Ctmp))
+      return false;
+    CNeg = CNegTmp;
+    C = Ctmp;
+    uint64_t Sub = (IsCUR ? 1ULL : 0ULL) | (ANeg ? 2ULL : 0ULL) |
+                   (BNeg ? 4ULL : 0ULL) | (CNeg ? 8ULL : 0ULL);
+    ApplyScale(Sub, false);
+    Pending.setOpcode(IsCUR ? KGPU::IADD3_UR : KGPU::IADD3_R);
+    R(Dst); R(A); R(B); R(C); I(Sub);
+    return Finish();
+  }
+  if (Base == "IADD" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool ANeg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::IADDI);
+    if (!ParseVec(Dst, ANeg) || ANeg || !expectComma() ||
+        !ParseVec(A, ANeg) || !expectComma() ||
+        !ParseImmRange(Imm, -32768, 32767))
+      return false;
+    uint64_t Sub = (ANeg ? 1ULL : 0ULL);
+    ApplyScale(Sub, true);
+    R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+    return Finish();
+  }
+  if (Base == "IMAD" || Base == "IDP4A") {
+    MCRegister Dst, A, B, C;
+    bool N1 = false, N2 = false;
+    Pending.clear();
+    if (!ParseVec(Dst, N1) || N1 || !expectComma() ||
+        !ParseVec(A, N1) || !expectComma())
+      return false;
+    // Operand 2 may be GPR or UR.
+    MCRegister Btmp;
+    bool BNeg = false;
+    if (!ParseRegOp(Btmp, BNeg) || BNeg || (!IsGPR(Btmp) && !IsUR(Btmp)))
+      return false;
+    if (!expectComma())
+      return false;
+    MCRegister Ctmp;
+    bool CNeg = false;
+    if (!ParseRegOp(Ctmp, CNeg) || CNeg || (!IsGPR(Ctmp) && !IsUR(Ctmp)))
+      return false;
+    bool BUR = IsUR(Btmp), CUR = IsUR(Ctmp);
+    if (BUR && CUR)
+      return false; // FFMA/IMAD double-UR source combination is illegal.
+    B = Btmp; C = Ctmp;
+    uint64_t Sub = (BUR ? 1ULL << 5 : 0) | (CUR ? 1ULL : 0) |
+                   (HasMod("HI") ? 1ULL << 1 : 0) |
+                   (Unsigned() ? 1ULL << 2 : 0);
+    bool Idp = Base == "IDP4A" || HasMod("S8") || HasMod("U8");
+    if (Idp) {
+      Sub |= 1ULL << 3;
+      if (HasMod("U8"))
+        Sub |= 1ULL << 4;
+    }
+    Pending.setOpcode(BUR ? KGPU::IMAD_UR : (CUR ? KGPU::IMAD_RU : KGPU::IMAD_RR));
+    R(Dst); R(A); R(B); R(C); I(Sub);
+    return Finish();
+  }
+  if (Base == "IMUL" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool Neg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::IMULI);
+    bool Uns = Unsigned();
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma())
+      return false;
+    if (Uns ? !ParseImmRange(Imm, 0, 65535)
+            : !ParseImmRange(Imm, -32768, 32767))
+      return false;
+    uint64_t Sub = (HasMod("HI") ? 1ULL : 0ULL) | (Uns ? 2ULL : 0ULL);
+    R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+    return Finish();
+  }
+  if (Base == "IMNMX") {
+    MCRegister Dst, A, B;
+    bool Neg = false;
+    Pending.clear();
+    if (!HasMod("I") && Base == "IMNMX") {
+      if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+          !ParseVec(A, Neg) || !expectComma() ||
+          !ParseRegOp(B, Neg) || Neg || (!IsGPR(B) && !IsUR(B)))
+        return false;
+      bool BUR = IsUR(B);
+      uint64_t Sub = (BUR ? 1ULL : 0ULL) |
+                     (HasMod("MAX") ? 2ULL : 0ULL) |
+                     (Unsigned() ? 4ULL : 0ULL);
+      Pending.setOpcode(BUR ? KGPU::IMNMX_UR : KGPU::IMNMX_R);
+      R(Dst); R(A); R(B); I(Sub);
+      return Finish();
+    }
+  }
+  if (Base == "IMNMX" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool Neg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::IMNMXI);
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseImmRange(Imm, -32768, 32767))
+      return false;
+    uint64_t Sub = (HasMod("MAX") ? 1ULL : 0ULL) | (Unsigned() ? 2ULL : 0ULL);
+    R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+    return Finish();
+  }
+  if (Base == "SHF" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool Neg = false;
+    int64_t Imm = 0;
+    Pending.clear();
     Pending.setOpcode(KGPU::SHFI);
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(Ra));
-    Pending.addOperand(MCOperand::createImm(Shift));
-    Pending.addOperand(MCOperand::createImm(Mode));
-  } else if (Base == "ISETP") {
-    MCRegister Dst, Ra, Rb, PSrc;
-    if (!parseReg(Dst) || !IsPRED(Dst) || !expectComma() ||
-        !parseReg(Ra) || !IsGPR(Ra) || !expectComma() || !parseReg(Rb) ||
-        !expectComma() || !parseReg(PSrc) || !IsPRED(PSrc))
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseImmRange(Imm, 0, 31))
       return false;
-    unsigned Cmp = 2;
-    if (HasMod("LT")) Cmp = 0;
-    else if (HasMod("LE")) Cmp = 1;
-    else if (HasMod("EQ")) Cmp = 2;
-    else if (HasMod("NE")) Cmp = 3;
-    else if (HasMod("GT")) Cmp = 4;
-    else if (HasMod("GE")) Cmp = 5;
-    bool Uns = HasMod("U") || HasMod("U32");
-    if (IsUR(Rb))
-      Pending.setOpcode(KGPU::ISETP_UR);
-    else if (IsGPR(Rb))
-      Pending.setOpcode(KGPU::ISETP_R);
-    else
+    R(Dst); R(A); I(Imm); I(ShiftMode());
+    return Finish();
+  }
+  if (Base == "SHF") {
+    MCRegister Dst, A, B, H;
+    bool Neg = false, BNeg = false;
+    Pending.clear();
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseRegOp(B, BNeg) || BNeg || (!IsGPR(B) && !IsUR(B)))
       return false;
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(Ra));
-    Pending.addOperand(MCOperand::createReg(Rb));
-    Pending.addOperand(MCOperand::createReg(PSrc));
-    Pending.addOperand(MCOperand::createImm(Cmp));
-    Pending.addOperand(MCOperand::createImm(Uns ? 1 : 0));
-  } else if (Base == "FADD") {
-    MCRegister Dst, Ra, Rb;
-    if (!parseReg(Dst) || !IsGPR(Dst) || !expectComma() ||
-        !parseReg(Ra) || !IsGPR(Ra) || !expectComma() || !parseReg(Rb))
-      return false;
-    if (IsUR(Rb))
-      Pending.setOpcode(KGPU::FADD_UR);
-    else if (IsGPR(Rb))
-      Pending.setOpcode(KGPU::FADD_R);
-    else
-      return false;
-    Pending.addOperand(MCOperand::createReg(Dst));
-    Pending.addOperand(MCOperand::createReg(Ra));
-    Pending.addOperand(MCOperand::createReg(Rb));
-  } else if (Base == "LDG" || Base == "STG") {
-    bool IsLDG = (Base == "LDG");
-    bool IsURForm = HasMod("UR");
-    for (const std::string &S : Mods) {
-      if (S != "UR" && S != "32")
+    bool BUR = IsUR(B);
+    bool Funnel = false;
+    if (Parser.getTok().is(AsmToken::Comma)) {
+      Parser.Lex();
+      if (!ParseVecPlain(H))
         return false;
-    }
-    MCRegister R0;
-    MemOp M;
-    if (!parseReg(R0) || !IsGPR(R0) || !expectComma() || !parseMem(M))
-      return false;
-    if (IsURForm) {
-      if (!IsUR(M.Base) || !M.Index || !IsGPR(*M.Index))
-        return false;
-      if (M.Offset % 4 != 0 || M.Offset < -256 || M.Offset > 252)
-        return false;
-      Pending.setOpcode(IsLDG ? KGPU::LDG_UR : KGPU::STG_UR);
-      Pending.addOperand(MCOperand::createReg(R0));
-      Pending.addOperand(MCOperand::createReg(M.Base));
-      Pending.addOperand(MCOperand::createReg(*M.Index));
-      Pending.addOperand(MCOperand::createImm(M.Offset));
+      Funnel = true;
     } else {
-      if (!IsGPR(M.Base) || M.Index)
-        return false;
-      Pending.setOpcode(IsLDG ? KGPU::LDG : KGPU::STG);
-      Pending.addOperand(MCOperand::createReg(R0));
-      Pending.addOperand(MCOperand::createReg(M.Base));
-      Pending.addOperand(MCOperand::createImm(M.Offset));
+      H = KGPU::R0;
     }
-  } else {
-    ParseError = true;
-    Error(Loc, "unrecognized instruction mnemonic");
-    return false;
+    uint64_t Mode = ShiftMode();
+    if (Funnel && Mode == 2)
+      return false;
+    uint64_t Sub = (BUR ? 1ULL : 0ULL) | (Mode << 1) | (Funnel ? 8ULL : 0ULL);
+    Pending.setOpcode(BUR ? KGPU::SHF_UR : KGPU::SHF_R);
+    R(Dst); R(A); R(B); R(H); I(Sub);
+    return Finish();
+  }
+  if (Base == "LOP3" || Base == "ULOP3") {
+    MCRegister Dst, A, B, C;
+    bool Neg = false;
+    bool Uniform = Base == "ULOP3";
+    Pending.clear();
+    Pending.setOpcode(Uniform ? KGPU::ULOP3 : KGPU::LOP3);
+    if (!(Uniform ? ParseURPlain(Dst) : ParseVecPlain(Dst)) || !expectComma() ||
+        !(Uniform ? ParseURPlain(A) : ParseVecPlain(A)) || !expectComma() ||
+        !(Uniform ? ParseURPlain(B) : ParseVecPlain(B)) || !expectComma() ||
+        !(Uniform ? ParseURPlain(C) : ParseVecPlain(C)))
+      return false;
+    int64_t Lut = 0;
+    if (Parser.getTok().is(AsmToken::Comma)) {
+      Parser.Lex();
+      if (!ParseImmRange(Lut, 0, 255))
+        return false;
+    }
+    R(Dst); R(A); R(B); R(C); I(Lut);
+    return Finish();
+  }
+  if (Base == "LOP" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool Neg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::LOPI);
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseImmRange(Imm, 0, 65535))
+      return false;
+    uint64_t Sub = 0;
+    if (HasMod("OR")) Sub = 1;
+    else if (HasMod("XOR")) Sub = 2;
+    else if (HasMod("AND_NOT") || HasMod("NOT")) Sub = 3;
+    R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+    return Finish();
+  }
+  if (Base == "ULOP" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool Neg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::ULOPI);
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseURPlain(A) ||
+        !expectComma() || !ParseImmRange(Imm, 0, 65535))
+      return false;
+    R(Dst); R(A); I(Imm & 0xffff); I(ULopCode());
+    return Finish();
+  }
+  if (Base == "PRMT" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool Neg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::PRMTI);
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseImmRange(Imm, 0, 65535))
+      return false;
+    R(Dst); R(A); I(Imm & 0xffff);
+    return Finish();
+  }
+  if (Base == "PRMT") {
+    MCRegister Dst, A, B, C;
+    bool Neg = false;
+    Pending.clear();
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseVec(B, Neg) || !expectComma() ||
+        !ParseRegOp(C, Neg) || Neg || (!IsGPR(C) && !IsUR(C)))
+      return false;
+    bool CUR = IsUR(C);
+    Pending.setOpcode(CUR ? KGPU::PRMT_UR : KGPU::PRMT_R);
+    R(Dst); R(A); R(B); R(C);
+    return Finish();
+  }
+  if (Base == "BITOP") {
+    MCRegister Dst, A;
+    bool Neg = false;
+    Pending.clear();
+    Pending.setOpcode(KGPU::BITOP);
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() || !ParseVec(A, Neg))
+      return false;
+    uint64_t Sub = 99;
+    if (HasMod("POPC")) Sub = 0;
+    if (HasMods({"FLO", "U32"})) Sub = 1;
+    if (HasMods({"FLO", "S32"})) Sub = 2;
+    if (HasMod("BREV")) Sub = 3;
+    if (HasMod("CTZ")) Sub = 4;
+    if (Sub > 4)
+      return false;
+    R(Dst); R(A); I(Sub);
+    return Finish();
+  }
+  if (Base == "ISETP") {
+    bool ImmForm = HasMod("I");
+    Pending.clear();
+    if (ImmForm) {
+      MCRegister Dst, A, Pd;
+      bool Neg = false, PNeg = false;
+      int64_t Imm = 0;
+      Pending.setOpcode(KGPU::ISETPI);
+      if (!ParsePredOp(Dst, Neg) || Neg || !expectComma() ||
+          !ParseVec(A, Neg) || Neg || !expectComma() ||
+          !ParseImmRange(Imm, -32768, 32767))
+        return false;
+      uint64_t Sub = CmpCode();
+      if (Unsigned()) Sub |= 8;
+      R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+      return Finish();
+    }
+    MCRegister Dst, A, B, Pd;
+    bool Neg = false, PNeg = false;
+    Pending.setOpcode(KGPU::ISETP_R);
+    if (!ParsePredOp(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || Neg || !expectComma() ||
+        !ParseRegOp(B, Neg) || Neg || (!IsGPR(B) && !IsUR(B)) ||
+        !expectComma() || !ParsePredOp(Pd, PNeg))
+      return false;
+    bool BUR = IsUR(B);
+    uint64_t Sub = (CmpCode() << 1) | (BUR ? 1ULL : 0ULL) |
+                   (Unsigned() ? 16ULL : 0ULL);
+    Pending.setOpcode(BUR ? KGPU::ISETP_UR : KGPU::ISETP_R);
+    R(Dst); R(A); R(B); R(Pd); I(PNeg ? 1 : 0); I(CombCode()); I(Sub);
+    return Finish();
+  }
+  if (Base == "SEL") {
+    MCRegister Dst, A, B, Pd;
+    bool Neg = false, PNeg = false;
+    Pending.clear();
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || !expectComma() ||
+        !ParseRegOp(B, Neg) || Neg || (!IsGPR(B) && !IsUR(B)) ||
+        !expectComma() || !ParsePredOp(Pd, PNeg))
+      return false;
+    bool BUR = IsUR(B);
+    Pending.setOpcode(BUR ? KGPU::SEL_UR : KGPU::SEL_R);
+    R(Dst); R(A); R(B); R(Pd); I(PNeg ? 1 : 0); I(0);
+    return Finish();
+  }
+  if (Base == "UIADD3") {
+    MCRegister Dst, A, B, C;
+    bool ANeg = false, BNeg = false, CNeg = false;
+    Pending.clear();
+    Pending.setOpcode(KGPU::UIADD3);
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseUROp(A, ANeg) ||
+        !expectComma() || !ParseUROp(B, BNeg) || !expectComma() ||
+        !ParseUROp(C, CNeg))
+      return false;
+    uint64_t Sub = (ANeg ? 2ULL : 0ULL) | (BNeg ? 4ULL : 0ULL) |
+                   (CNeg ? 8ULL : 0ULL);
+    ApplyScale(Sub, false);
+    R(Dst); R(A); R(B); R(C); I(Sub);
+    return Finish();
+  }
+  if (Base == "UIADD" && HasMod("I")) {
+    MCRegister Dst, A;
+    bool ANeg = false;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::UIADDI);
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseUROp(A, ANeg) ||
+        !expectComma() || !ParseImmRange(Imm, -32768, 32767))
+      return false;
+    uint64_t Sub = (ANeg ? 1ULL : 0ULL);
+    ApplyScale(Sub, true);
+    R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+    return Finish();
+  }
+  if (Base == "UIMAD") {
+    MCRegister Dst, A, B, C;
+    Pending.clear();
+    Pending.setOpcode(KGPU::UIMAD);
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseURPlain(A) ||
+        !expectComma() || !ParseURPlain(B) || !expectComma() ||
+        !ParseURPlain(C))
+      return false;
+    uint64_t Sub = (HasMod("HI") ? 2ULL : 0ULL) | (Unsigned() ? 4ULL : 0ULL);
+    R(Dst); R(A); R(B); R(C); I(Sub);
+    return Finish();
+  }
+  if (Base == "UIMUL" && HasMod("I")) {
+    MCRegister Dst, A;
+    int64_t Imm = 0;
+    Pending.clear();
+    Pending.setOpcode(KGPU::UIMULI);
+    bool Uns = Unsigned();
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseURPlain(A) ||
+        !expectComma())
+      return false;
+    if (Uns ? !ParseImmRange(Imm, 0, 65535)
+            : !ParseImmRange(Imm, -32768, 32767))
+      return false;
+    uint64_t Sub = (HasMod("HI") ? 1ULL : 0ULL) | (Uns ? 2ULL : 0ULL);
+    R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+    return Finish();
+  }
+  if (Base == "UISETP") {
+    bool ImmForm = HasMod("I");
+    Pending.clear();
+    if (ImmForm) {
+      MCRegister Dst, A;
+      bool Neg = false;
+      int64_t Imm = 0;
+      Pending.setOpcode(KGPU::UISETPI);
+      bool Uns = Unsigned();
+      if (!ParseUPredOp(Dst, Neg) || Neg || !expectComma() ||
+          !ParseURPlain(A) || !expectComma())
+        return false;
+      if (Uns ? !ParseImmRange(Imm, 0, 65535)
+              : !ParseImmRange(Imm, -32768, 32767))
+        return false;
+      uint64_t Sub = CmpCode() | (Uns ? 8ULL : 0ULL);
+      R(Dst); R(A); I(Imm & 0xffff); I(Sub);
+      return Finish();
+    }
+    MCRegister Dst, A, B, Pd;
+    bool Neg = false, PNeg = false;
+    Pending.setOpcode(KGPU::UISETP);
+    if (!ParseUPredOp(Dst, Neg) || Neg || !expectComma() ||
+        !ParseURPlain(A) || !expectComma() || !ParseURPlain(B) ||
+        !expectComma() || !ParseUPredOp(Pd, PNeg))
+      return false;
+    uint64_t Sub = CmpCode() | (Unsigned() ? 8ULL : 0ULL);
+    R(Dst); R(A); R(B); R(Pd); I(PNeg ? 1 : 0); I(CombCode()); I(Sub);
+    return Finish();
+  }
+  if (Base == "VOTEU") {
+    MCRegister Dst, Up, Ps;
+    bool Neg = false, PNeg = false;
+    Pending.clear();
+    Pending.setOpcode(KGPU::VOTEU);
+    if (!ParseURPlain(Dst) || !expectComma() || !ParseUPredOp(Up, Neg) ||
+        !expectComma() || !ParsePredOp(Ps, PNeg))
+      return false;
+    uint64_t Mode = 0;
+    if (HasMod("ALL")) Mode = 1;
+    else if (HasMod("EQ")) Mode = 2;
+    uint64_t Packed = (((MRI->getEncodingValue(Up) & 7) << 4) | (PNeg ? 8ULL : 0ULL) | (MRI->getEncodingValue(Ps) & 7));
+    R(Dst); I(Packed & 0xffff); I(Mode);
+    return Finish();
+  }
+  if (Base == "UMSK") {
+    Pending.clear();
+    Pending.setOpcode(KGPU::UMSK);
+    bool IsAnd = HasMod("AND");
+    bool IsEls = HasMod("ELS");
+    bool IsSet = HasMod("SET");
+    unsigned Count = (IsAnd ? 1 : 0) + (IsEls ? 1 : 0) + (IsSet ? 1 : 0);
+    if (Count != 1)
+      return false;
+    if (IsAnd) {
+      MCRegister Dst, Ps;
+      bool Neg = false, PNeg = false;
+      if (!ParseURPlain(Dst) || !expectComma() || !ParsePredOp(Ps, PNeg))
+        return false;
+      uint64_t Packed = (PNeg ? 8ULL : 0ULL) | (MRI->getEncodingValue(Ps) & 7);
+      R(Dst); R(KGPU::UR0); I(Packed); I(0);
+      return Finish();
+    }
+    MCRegister Src;
+    if (!ParseURPlain(Src))
+      return false;
+    uint64_t Mode = IsEls ? 1 : 2;
+    R(KGPU::UR0); R(Src); I(0); I(Mode);
+    return Finish();
+  }
+  if (Base == "FADD") {
+    MCRegister Dst, A, B;
+    bool Neg = false;
+    Pending.clear();
+    if (!ParseVec(Dst, Neg) || Neg || !expectComma() ||
+        !ParseVec(A, Neg) || Neg || !expectComma() ||
+        !ParseRegOp(B, Neg) || Neg || (!IsGPR(B) && !IsUR(B)))
+      return false;
+    bool BUR = IsUR(B);
+    Pending.setOpcode(BUR ? KGPU::FADD_UR : KGPU::FADD_R);
+    R(Dst); R(A); R(B);
+    return Finish();
+  }
+  if (Base == "LDG" || Base == "STG") {
+    Pending.clear();
+    bool Load = Base == "LDG";
+    bool URForm = HasMod("UR");
+    if (HasMod("U8") || HasMod("S8") || HasMod("U16") || HasMod("S16") ||
+        HasMod("64") || HasMod("128") || HasMod("CG") || HasMod("WT"))
+      return false;
+    int Size = 4;
+    MCRegister Dst, BaseR;
+    std::optional<MCRegister> Index;
+    int64_t Off = 0;
+    Pending.setOpcode(Load ? (URForm ? KGPU::LDG_UR : KGPU::LDG)
+                           : (URForm ? KGPU::STG_UR : KGPU::STG));
+    if (!ParseVecPlain(Dst) || !expectComma() ||
+        !MemHandler(Dst, BaseR, Index, Off))
+      return false;
+    if (URForm) {
+      if (!Index || !IsUR(BaseR) || !IsGPR(*Index) || Off % 4 != 0 ||
+          Off < -256 || Off > 252)
+        return false;
+      R(Dst); R(BaseR); R(*Index); I(Off); I(Size);
+    } else {
+      if (Index || !IsGPR(BaseR) || Off < -32768 || Off > 65535)
+        return false;
+      R(Dst); R(BaseR); I(Off); I(Size);
+    }
+    return Finish();
   }
 
-  Pending.addOperand(MCOperand::createReg(Guard));
-  Pending.addOperand(MCOperand::createImm(GuardInv));
-  return true;
+  ParseError = true;
+  Error(Loc, "unrecognized instruction mnemonic");
+  return false;
 }
 
 bool KGPUAsmParser::parseRegister(MCRegister &Reg, SMLoc &StartLoc,
@@ -533,7 +1073,8 @@ bool KGPUAsmParser::parseInstruction(ParseInstructionInfo & /*Info*/,
       G = G.drop_front(1);
     }
     if (!lookupReg(G, Guard) ||
-        !MRI->getRegClass(KGPU::PREDRegClassID).contains(Guard)) {
+        (!MRI->getRegClass(KGPU::PREDRegClassID).contains(Guard) &&
+         !MRI->getRegClass(KGPU::UPREDRegClassID).contains(Guard))) {
       Error(NameLoc, "invalid predicate guard");
       Parser.eatToEndOfStatement();
       return true;

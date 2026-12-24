@@ -1,4 +1,4 @@
-//===-- KGPUISel.h - Minimal KGPU Instruction Selection ---------*- C++ -*-===//
+//===-- KGPUISel.h - KGPU Instruction Selection -----------------*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -9,23 +9,16 @@
 #ifndef LLVM_LIB_TARGET_KGPU_KGPUISEL_H
 #define LLVM_LIB_TARGET_KGPU_KGPUISEL_H
 
+#include "KGPUInstrInfo.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
-#include "llvm/IR/User.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/Support/Compiler.h"
+#include <cstdint>
 
 namespace llvm {
-
-class BasicBlock;
-class CallInst;
-class GetElementPtrInst;
-class ICmpInst;
-class Instruction;
-class LoadInst;
-class MachineInstrBuilder;
-class MachineRegisterInfo;
-class StoreInst;
-class Value;
-class KGPUInstrInfo;
 
 class PassRegistry;
 void initializeKGPUISelPass(PassRegistry &);
@@ -36,54 +29,121 @@ public:
   KGPUISel();
 
   bool runOnMachineFunction(MachineFunction &MF) override;
+  StringRef getPassName() const override {
+    return "KGPU instruction selection";
+  }
 
 private:
   struct ValueRef {
     Register Reg;
     bool Uniform = false;
+    Register Hi;
+    bool Is64 = false;
+    unsigned Bits = 32;
   };
+
+  struct PredRef {
+    Register Reg = 0;
+    bool Neg = false;
+    bool Uniform = false;
+  };
+
   struct AddrRef {
     Register Base;
     bool Uniform = false;
-    Register Index;
+    Register Index = 0;
     int64_t Offset = 0;
     bool Valid = false;
   };
 
   MachineFunction *MF = nullptr;
   MachineBasicBlock *MBB = nullptr;
-  MachineRegisterInfo *MRI = nullptr;
   const KGPUInstrInfo *TII = nullptr;
-  Register GuardReg;
-  int GuardInv = 0;
+  MachineRegisterInfo *MRI = nullptr;
   DenseMap<const Value *, ValueRef> Values;
+  DenseMap<const Value *, PredRef> Preds;
   DenseMap<const Value *, AddrRef> Addrs;
 
-  void fail(const Twine &Msg) const;
+  Register GuardReg = 0;
+  int64_t GuardInv = 0;
+  bool ForceNoDefer = false;
+
+  [[noreturn]] void fail(const Twine &Msg) const;
+  bool isGuarded() const;
   Register newGPR();
   Register newUR();
+  Register newPred(bool Uniform);
   MachineInstrBuilder startMI(unsigned Opcode);
   void addGuard(MachineInstrBuilder &MIB);
+  void addUniformGuard(MachineInstrBuilder &MIB);
   void emitExit();
   void emitMOVImm(Register Dst, uint32_t Val, bool ZExt);
   Register materializeConst(uint32_t Val);
-  ValueRef getVal(const Value *V);
+  Register materializeURConst(uint32_t Val);
+  void materializeConst64(uint64_t Val, Register &Hi, Register &Lo);
+  Register truncate32(Register V, unsigned Bits);
+  Register extend32(Register V, unsigned FromBits, bool Signed);
+  Register signExtend32(Register V, unsigned Bits);
+  Register predicateToGPR(const PredRef &P);
   Register asGPR(const Value *V);
   Register asUR(const Value *V);
-  void selectGEP(GetElementPtrInst *GEP);
+  Register asGPRVal(const ValueRef &V);
+  Register asURVal(const ValueRef &V);
+  ValueRef getVal(const Value *V);
+  ValueRef getVal32(const Value *V, bool Signed);
+  PredRef getPred(const Value *V);
   AddrRef resolvePointer(Value *Ptr);
+  void selectGEP(GetElementPtrInst *GEP);
   void selectParamLoad(const CallInst *CI, Register Dst);
   void selectIntrinsic(CallInst *CI);
-  ValueRef selectAdd(const Value *L, const Value *R);
-  ValueRef selectMul(const Value *L, const Value *R);
-  Register addConstantOffset(Register Base, int64_t Off);
+  void selectBinary(BinaryOperator *BO);
+  void selectICmp(ICmpInst *Cmp);
+  void selectSelect(SelectInst *SI);
+  void selectCast(CastInst *CI);
   void selectLoad(LoadInst *LI);
   void selectStore(StoreInst *SI);
-  void emitComparePredicate(ICmpInst *Cmp);
   void selectInstruction(Instruction &I);
   void selectBlock(BasicBlock &BB);
-  bool isVoidReturn(BasicBlock &BB);
+  void emitComparePredicate(ICmpInst *Cmp, bool Uniform);
+  PredRef emitCompare(Value *LHS, Value *RHS, CmpInst::Predicate P);
+  PredRef emitSetp(Register A, Register B, bool BUR, unsigned Cmp,
+                   bool Unsigned);
+  PredRef emitSetpComb(Register A, Register B, bool BUR, unsigned Cmp,
+                       bool Unsigned, const PredRef &Ps, unsigned Comb);
+  PredRef emitSetpImm(Register A, int64_t Imm, unsigned Cmp, bool Unsigned);
+  PredRef combinePreds(const PredRef &A, const PredRef &B, unsigned Comb);
+  Register emitSel(Register A, Register B, bool BUR, const PredRef &P,
+                   unsigned Comb = 0);
+  ValueRef emitAdd32(ValueRef A, ValueRef B);
+  ValueRef emitSub32(ValueRef A, ValueRef B);
+  ValueRef emitMul32(ValueRef A, ValueRef B, bool High, bool Signed);
+  ValueRef emitBitwise32(ValueRef A, ValueRef B, unsigned OpKind);
+  ValueRef emitShift32(ValueRef A, ValueRef B, bool ShiftUniform,
+                       uint32_t Cmp, unsigned Kind, bool HaveConst);
+  ValueRef emitMinMax32(ValueRef A, ValueRef B, bool IsMax, bool Signed);
+  ValueRef emitUDivRem32(ValueRef A, ValueRef B, bool Rem, bool Signed);
+  ValueRef emitAdd(Value *L, Value *R, unsigned Bits);
+  ValueRef emitSub(Value *L, Value *R, unsigned Bits);
+  ValueRef emitMul(Value *L, Value *R, unsigned Bits, bool High, bool Signed);
+  ValueRef emitUDivRem(Value *L, Value *R, unsigned Bits, bool Rem,
+                       bool Signed);
+  ValueRef emitShift(BinaryOperator *BO);
+  ValueRef emitLogical(BinaryOperator *BO);
+  ValueRef emitMinMax(Value *L, Value *R, bool IsMax, bool Signed,
+                      unsigned Bits);
+  ValueRef emitI64Add(ValueRef A, ValueRef B, bool Sub);
+  ValueRef emitI64ShiftConst(ValueRef A, unsigned Amt, unsigned Kind);
+  ValueRef emitI64Shift(ValueRef A, ValueRef Amt, bool AmtUniform,
+                        uint32_t ConstAmt, bool HaveConst, unsigned Kind);
+  ValueRef emitI64Mul(ValueRef A, ValueRef B);
+  PredRef emitI64Compare(ValueRef A, ValueRef B, CmpInst::Predicate P);
+  ValueRef emitI64Select(ValueRef T, ValueRef F, const PredRef &P);
+  ValueRef emitI64Logical(ValueRef A, ValueRef B, unsigned OpKind);
+  ValueRef emitI64UDivRem(ValueRef A, ValueRef B, bool Rem, bool Signed);
+  Register addConstantOffset(Register Base, int64_t Off);
+  unsigned cmpCode(CmpInst::Predicate P, bool &Unsigned) const;
   bool isBodyBlock(BasicBlock *B, BasicBlock *Join);
+  bool isVoidReturn(BasicBlock &BB);
   void selectKernel(Function &F);
 };
 
@@ -91,4 +151,4 @@ FunctionPass *createKGPUISelPass();
 
 } // namespace llvm
 
-#endif
+#endif // LLVM_LIB_TARGET_KGPU_KGPUISEL_H

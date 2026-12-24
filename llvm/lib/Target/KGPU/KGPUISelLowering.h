@@ -18,6 +18,13 @@ class KGPUSubtarget;
 class KGPUTargetLowering : public TargetLowering {
 public:
   KGPUTargetLowering(const TargetMachine &TM, const KGPUSubtarget &STI);
+
+  bool isCheapToSpeculateCttz(Type *Ty) const override {
+    return Ty->isIntegerTy(32);
+  }
+  bool isCheapToSpeculateCtlz(Type *Ty) const override {
+    return Ty->isIntegerTy(32);
+  }
 };
 
 } // namespace llvm

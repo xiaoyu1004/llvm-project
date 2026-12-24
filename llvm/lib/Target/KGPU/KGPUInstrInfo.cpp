@@ -35,6 +35,7 @@ void KGPUInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc))
         .addReg(KGPU::RZ)
         .addReg(KGPU::RZ)
+        .addImm(0)
         .addReg(KGPU::PT)
         .addImm(0);
     return;
@@ -44,7 +45,34 @@ void KGPUInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
         .addReg(SrcReg, getKillRegState(KillSrc))
         .addReg(KGPU::URZ)
         .addReg(KGPU::URZ)
+        .addImm(0)
+        .addReg(KGPU::UPT)
+        .addImm(0);
+    return;
+  }
+  if (KGPU::PREDRegClass.contains(DestReg) &&
+      KGPU::PREDRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(KGPU::ISETP_R), DestReg)
+        .addReg(KGPU::RZ)
+        .addReg(KGPU::RZ)
+        .addReg(SrcReg, getKillRegState(KillSrc))
+        .addImm(0)
+        .addImm(0)
+        .addImm(4) // EQ
         .addReg(KGPU::PT)
+        .addImm(0);
+    return;
+  }
+  if (KGPU::UPREDRegClass.contains(DestReg) &&
+      KGPU::UPREDRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(KGPU::UISETP), DestReg)
+        .addReg(KGPU::URZ)
+        .addReg(KGPU::URZ)
+        .addReg(SrcReg, getKillRegState(KillSrc))
+        .addImm(0)
+        .addImm(0)
+        .addImm(2) // EQ
+        .addReg(KGPU::UPT)
         .addImm(0);
     return;
   }
@@ -58,7 +86,7 @@ void KGPUInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   if (DstUR && SrcGPR) {
     BuildMI(MBB, MI, DL, get(KGPU::R2UR), DestReg)
         .addReg(SrcReg, getKillRegState(KillSrc))
-        .addReg(KGPU::PT)
+        .addReg(KGPU::UPT)
         .addImm(0);
     return;
   }

@@ -21479,7 +21479,32 @@ static Value *MakeHalfType(unsigned IntrinsicID, unsigned BuiltinID,
 Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
                                             const CallExpr *E) {
   llvm::Intrinsic::ID ID;
+  bool HasThreeArgs = false;
   switch (BuiltinID) {
+  case KGPU::BI__builtin_kgpu_prmt:
+    ID = llvm::Intrinsic::kgpu_prmt;
+    HasThreeArgs = true;
+    break;
+  case KGPU::BI__builtin_kgpu_dp4a_s8:
+    ID = llvm::Intrinsic::kgpu_dp4a_s8;
+    HasThreeArgs = true;
+    break;
+  case KGPU::BI__builtin_kgpu_dp4a_u8s8:
+    ID = llvm::Intrinsic::kgpu_dp4a_u8s8;
+    HasThreeArgs = true;
+    break;
+  case KGPU::BI__builtin_kgpu_fshl:
+  case KGPU::BI__builtin_kgpu_fshr: {
+    llvm::Intrinsic::ID FID =
+        BuiltinID == KGPU::BI__builtin_kgpu_fshl ? llvm::Intrinsic::fshl
+                                                 : llvm::Intrinsic::fshr;
+    llvm::Function *Fn =
+        CGM.getIntrinsic(FID, {Builder.getInt32Ty()});
+    return Builder.CreateCall(
+        Fn, {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1)),
+             EmitScalarExpr(E->getArg(2))},
+        "kgpu.funnel");
+  }
   case KGPU::BI__builtin_kgpu_read_tid_x:
     ID = llvm::Intrinsic::kgpu_read_tid_x;
     break;
@@ -21519,6 +21544,12 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
   default:
     return nullptr;
   }
+  if (HasThreeArgs)
+    return Builder.CreateCall(
+        CGM.getIntrinsic(ID),
+        {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1)),
+         EmitScalarExpr(E->getArg(2))},
+        "kgpu.intr");
   return Builder.CreateCall(CGM.getIntrinsic(ID), std::nullopt, "kgpu.read");
 }
 

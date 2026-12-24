@@ -24,6 +24,7 @@ add_llvm_target(KGPUCodeGen
   KGPURegisterInfo.cpp
   KGPUSubtarget.cpp
   KGPUTargetMachine.cpp
+  KGPUTargetTransformInfo.cpp
 
   DEPENDS
   intrinsics_gen

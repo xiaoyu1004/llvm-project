@@ -1,4 +1,4 @@
-//===-- KGPUISel.cpp - Minimal KGPU Instruction Selection -----------------===//
+//===-- KGPUISel.cpp - KGPU Instruction Selection -------------------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -6,11 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// C05 minimal IR-to-machine instruction selection for KGPU kernels.
-// Supports straight-line integer/float kernels and a single if-then diamond
-// lowered to straight-line predication. Values are kept in virtual GPR32/UR32
-// registers so the standard Greedy/Fast register allocator assigns physical
-// registers. Predicate values use fixed P0 for the single predicated region.
+// IR-to-machine instruction selection for KGPU kernels. Supports straight-line
+// integer/float kernels and a single if-then diamond lowered to predication.
 //
 //===----------------------------------------------------------------------===//
 
@@ -43,12 +40,21 @@ void KGPUISel::fail(const Twine &Msg) const {
   report_fatal_error("KGPU: " + Msg, false);
 }
 
+bool KGPUISel::isGuarded() const {
+  return GuardReg != KGPU::PT || GuardInv != 0;
+}
+
 Register KGPUISel::newGPR() {
   return MRI->createVirtualRegister(&KGPU::GPR32RegClass);
 }
 
 Register KGPUISel::newUR() {
   return MRI->createVirtualRegister(&KGPU::UR32RegClass);
+}
+
+Register KGPUISel::newPred(bool Uniform) {
+  return MRI->createVirtualRegister(Uniform ? &KGPU::UPREDRegClass
+                                            : &KGPU::PREDRegClass);
 }
 
 MachineInstrBuilder KGPUISel::startMI(unsigned Opcode) {
@@ -60,8 +66,12 @@ void KGPUISel::addGuard(MachineInstrBuilder &MIB) {
   MIB.addImm(GuardInv);
 }
 
+void KGPUISel::addUniformGuard(MachineInstrBuilder &MIB) {
+  MIB.addReg(KGPU::UPT);
+  MIB.addImm(0);
+}
+
 void KGPUISel::emitExit() {
-  // EXIT is unconditional; it never uses P0 as a guard.
   MachineInstrBuilder MIB = startMI(KGPU::EXIT);
   MIB.addReg(KGPU::PT);
   MIB.addImm(0);
@@ -76,33 +86,116 @@ void KGPUISel::emitMOVImm(Register Dst, uint32_t Val, bool ZExt) {
 
 Register KGPUISel::materializeConst(uint32_t Val) {
   Register Dst = newGPR();
-  if (Val <= 0x7FFFFF) {
-    emitMOVImm(Dst, Val, /*ZExt=*/false);
+  if (Val <= 0x7FFFFF || Val >= 0xFF800000) {
+    emitMOVImm(Dst, Val & 0xFFFFFF, /*ZExt=*/false);
     return Dst;
   }
   if (Val <= 0xFFFFFF) {
     emitMOVImm(Dst, Val, /*ZExt=*/true);
     return Dst;
   }
-  uint32_t Lo = Val & 0xFFFFFF;
-  uint32_t Hi = Val >> 24;
   Register RLo = newGPR();
-  emitMOVImm(RLo, Lo, /*ZExt=*/true);
-  Register RHi = newGPR();
-  emitMOVImm(RHi, Hi, /*ZExt=*/false);
+  emitMOVImm(RLo, Val & 0xFFFF, /*ZExt=*/false);
+  MachineInstrBuilder MIB = startMI(KGPU::MOVHI);
+  MIB.addReg(Dst, RegState::Define);
+  MIB.addReg(RLo);
+  MIB.addImm(static_cast<int64_t>((Val >> 16) & 0xFFFF));
+  addGuard(MIB);
+  return Dst;
+}
+
+Register KGPUISel::materializeURConst(uint32_t Val) {
+  Register Dst = newUR();
+  if (Val <= 0x7FFFFF || Val >= 0xFF800000) {
+    MachineInstrBuilder MIB = startMI(KGPU::UMOVI);
+    MIB.addReg(Dst, RegState::Define);
+    MIB.addImm(static_cast<int64_t>(Val & 0xFFFFFF));
+    MIB.addImm(0);
+    addUniformGuard(MIB);
+    return Dst;
+  }
+  {
+    MachineInstrBuilder MIB = startMI(KGPU::UMOVI);
+    MIB.addReg(Dst, RegState::Define);
+    MIB.addImm(static_cast<int64_t>(Val & 0xFFFF));
+    MIB.addImm(0);
+    addUniformGuard(MIB);
+  }
+  Register Merged = newUR();
+  MachineInstrBuilder MIB = startMI(KGPU::UMOVHI);
+  MIB.addReg(Merged, RegState::Define);
+  MIB.addReg(Dst);
+  MIB.addImm(static_cast<int64_t>((Val >> 16) & 0xFFFF));
+  addUniformGuard(MIB);
+  return Merged;
+}
+
+void KGPUISel::materializeConst64(uint64_t Val, Register &Hi, Register &Lo) {
+  uint32_t L = static_cast<uint32_t>(Val);
+  uint32_t H = static_cast<uint32_t>(Val >> 32);
+  Lo = (L == 0) ? Register(KGPU::RZ) : materializeConst(L);
+  Hi = (H == 0) ? Register(KGPU::RZ) : materializeConst(H);
+}
+
+Register KGPUISel::truncate32(Register V, unsigned Bits) {
+  if (Bits >= 32)
+    return V;
+  uint32_t Mask = (Bits >= 31) ? 0xFFFFFFFFu : ((1u << Bits) - 1u);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::LOPI);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(V);
+  MIB.addImm(static_cast<int64_t>(Mask));
+  MIB.addImm(0); // AND
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::signExtend32(Register V, unsigned Bits) {
+  if (Bits >= 32)
+    return V;
+  unsigned Shift = 32 - Bits;
+  Register T = newGPR();
   MachineInstrBuilder SH = startMI(KGPU::SHFI);
-  SH.addReg(RHi, RegState::Define);
-  SH.addReg(RHi);
-  SH.addImm(24);
+  SH.addReg(T, RegState::Define);
+  SH.addReg(V);
+  SH.addImm(static_cast<int64_t>(Shift));
   SH.addImm(0); // SHL
   addGuard(SH);
-  MachineInstrBuilder ADD = startMI(KGPU::IADD3_R);
-  ADD.addReg(Dst, RegState::Define);
-  ADD.addReg(RLo);
-  ADD.addReg(KGPU::RZ);
-  ADD.addReg(RHi);
-  addGuard(ADD);
-  return Dst;
+  Register D = newGPR();
+  MachineInstrBuilder SA = startMI(KGPU::SHFI);
+  SA.addReg(D, RegState::Define);
+  SA.addReg(T);
+  SA.addImm(static_cast<int64_t>(Shift));
+  SA.addImm(2); // SHR_S32
+  addGuard(SA);
+  return D;
+}
+
+Register KGPUISel::extend32(Register V, unsigned FromBits, bool Signed) {
+  if (FromBits >= 32)
+    return V;
+  return Signed ? signExtend32(V, FromBits) : truncate32(V, FromBits);
+}
+
+Register KGPUISel::predicateToGPR(const PredRef &P) {
+  if (P.Reg == KGPU::PT) {
+    return materializeConst(P.Neg ? 0u : 1u);
+  }
+  if (!P.Reg)
+    fail("invalid predicate register in kernel '" +
+         MF->getFunction().getName() + "'");
+  Register One = materializeConst(1);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::SEL_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(One);
+  MIB.addReg(KGPU::RZ);
+  MIB.addReg(P.Reg);
+  MIB.addImm(P.Neg ? 1 : 0);
+  MIB.addImm(0);
+  addGuard(MIB);
+  return D;
 }
 
 KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
@@ -110,15 +203,37 @@ KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
   if (It != Values.end())
     return It->second;
 
-  if (auto *CI = dyn_cast<ConstantInt>(V)) {
-    if (CI->getBitWidth() != 32)
-      fail("unsupported integer constant width " +
-           Twine(CI->getBitWidth()) + " in kernel '" +
-           MF->getFunction().getName() + "'");
-    uint32_t Bits = static_cast<uint32_t>(CI->getZExtValue());
-    ValueRef R{materializeConst(Bits), false};
+  auto PIt = Preds.find(V);
+  if (PIt != Preds.end()) {
+    Register G = predicateToGPR(PIt->second);
+    ValueRef R{G, false, Register(), false, 32};
     Values[V] = R;
     return R;
+  }
+
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    unsigned BW = CI->getBitWidth();
+    if (BW == 1) {
+      uint32_t Val = CI->isZero() ? 0u : 1u;
+      ValueRef R{materializeConst(Val), false, Register(), false, 32};
+      Values[V] = R;
+      return R;
+    }
+    if (BW <= 32) {
+      uint32_t Val = static_cast<uint32_t>(CI->getZExtValue());
+      ValueRef R{materializeConst(Val), false, Register(), false, BW};
+      Values[V] = R;
+      return R;
+    }
+    if (BW == 64) {
+      Register Lo, Hi;
+      materializeConst64(CI->getZExtValue(), Hi, Lo);
+      ValueRef R{Lo, false, Hi, true, 64};
+      Values[V] = R;
+      return R;
+    }
+    fail("unsupported integer constant width " + Twine(BW) +
+         " in kernel '" + MF->getFunction().getName() + "'");
   }
   if (auto *CF = dyn_cast<ConstantFP>(V)) {
     if (!CF->getType()->isFloatTy())
@@ -126,17 +241,24 @@ KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
            MF->getFunction().getName() + "'");
     uint32_t Bits = static_cast<uint32_t>(
         CF->getValueAPF().bitcastToAPInt().getZExtValue());
-    ValueRef R{materializeConst(Bits), false};
+    ValueRef R{materializeConst(Bits), false, Register(), false, 32};
     Values[V] = R;
     return R;
   }
   if (isa<ConstantPointerNull>(V)) {
-    ValueRef R{materializeConst(0), false};
+    ValueRef R{materializeConst(0), false, Register(), false, 32};
     Values[V] = R;
     return R;
   }
   if (isa<UndefValue>(V) || isa<PoisonValue>(V)) {
-    ValueRef R{materializeConst(0), false};
+    Type *Ty = V->getType();
+    unsigned BW = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() : 32;
+    if (BW == 64) {
+      ValueRef R{Register(KGPU::RZ), false, Register(KGPU::RZ), true, 64};
+      Values[V] = R;
+      return R;
+    }
+    ValueRef R{materializeConst(0), false, Register(), false, BW};
     Values[V] = R;
     return R;
   }
@@ -167,21 +289,24 @@ KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
           B.addReg(Cur);
           B.addReg(A.Index);
           B.addReg(KGPU::RZ);
+          B.addImm(0);
           addGuard(B);
           Cur = Sum;
         }
         if (A.Offset != 0) {
-          Register C = materializeConst(static_cast<uint32_t>(A.Offset));
+          Register C =
+              materializeConst(static_cast<uint32_t>(A.Offset));
           Register Sum = newGPR();
           MachineInstrBuilder B = startMI(KGPU::IADD3_R);
           B.addReg(Sum, RegState::Define);
           B.addReg(Cur);
           B.addReg(C);
           B.addReg(KGPU::RZ);
+          B.addImm(0);
           addGuard(B);
           Cur = Sum;
         }
-        ValueRef R{Cur, false};
+        ValueRef R{Cur, false, Register(), false, 32};
         Values[V] = R;
         return R;
       }
@@ -193,6 +318,7 @@ KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
         B.addReg(Cur);
         B.addReg(A.Index);
         B.addReg(KGPU::RZ);
+        B.addImm(0);
         addGuard(B);
         Cur = Sum;
       }
@@ -204,12 +330,24 @@ KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
         B.addReg(Cur);
         B.addReg(C);
         B.addReg(KGPU::RZ);
+        B.addImm(0);
         addGuard(B);
         Cur = Sum;
       }
-      ValueRef R{Cur, false};
+      ValueRef R{Cur, false, Register(), false, 32};
       Values[V] = R;
       return R;
+    }
+  }
+  if (auto *I = dyn_cast<Instruction>(V)) {
+    if (!I->isTerminator()) {
+      bool Saved = ForceNoDefer;
+      ForceNoDefer = true;
+      selectInstruction(const_cast<Instruction &>(*I));
+      ForceNoDefer = Saved;
+      It = Values.find(V);
+      if (It != Values.end())
+        return It->second;
     }
   }
 
@@ -218,8 +356,19 @@ KGPUISel::ValueRef KGPUISel::getVal(const Value *V) {
   return ValueRef{};
 }
 
-Register KGPUISel::asGPR(const Value *V) {
+KGPUISel::ValueRef KGPUISel::getVal32(const Value *V, bool Signed) {
   ValueRef R = getVal(V);
+  if (R.Is64)
+    fail("unexpected 64-bit operand in 32-bit operation in kernel '" +
+         MF->getFunction().getName() + "'");
+  if (R.Bits == 32)
+    return R;
+  Register G = R.Uniform ? asGPRVal(R) : R.Reg;
+  Register E = extend32(G, R.Bits, Signed);
+  return ValueRef{E, false, Register(), false, 32};
+}
+
+Register KGPUISel::asGPRVal(const ValueRef &R) {
   if (!R.Uniform)
     return R.Reg;
   Register D = newGPR();
@@ -230,16 +379,114 @@ Register KGPUISel::asGPR(const Value *V) {
   return D;
 }
 
-Register KGPUISel::asUR(const Value *V) {
-  ValueRef R = getVal(V);
+Register KGPUISel::asURVal(const ValueRef &R) {
   if (R.Uniform)
     return R.Reg;
   Register D = newUR();
   MachineInstrBuilder MIB = startMI(KGPU::R2UR);
   MIB.addReg(D, RegState::Define);
   MIB.addReg(R.Reg);
-  addGuard(MIB);
+  addUniformGuard(MIB);
   return D;
+}
+
+Register KGPUISel::asGPR(const Value *V) {
+  return asGPRVal(getVal(V));
+}
+
+Register KGPUISel::asUR(const Value *V) {
+  return asURVal(getVal(V));
+}
+
+KGPUISel::PredRef KGPUISel::getPred(const Value *V) {
+  auto It = Preds.find(V);
+  if (It != Preds.end())
+    return It->second;
+
+  if (auto *CI = dyn_cast<ConstantInt>(V)) {
+    if (CI->getBitWidth() == 1) {
+      PredRef P{KGPU::PT, CI->isZero(), false};
+      Preds[V] = P;
+      return P;
+    }
+  }
+  if (auto *Cmp = dyn_cast<ICmpInst>(V)) {
+    PredRef P = emitCompare(Cmp->getOperand(0), Cmp->getOperand(1),
+                            Cmp->getPredicate());
+    Preds[Cmp] = P;
+    return P;
+  }
+  if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getType()->isIntegerTy(1)) {
+      PredRef A = getPred(BO->getOperand(0));
+      PredRef B = getPred(BO->getOperand(1));
+      PredRef R;
+      switch (BO->getOpcode()) {
+      case Instruction::And:
+      case Instruction::Mul:
+        R = combinePreds(A, B, 0);
+        break;
+      case Instruction::Or:
+        R = combinePreds(A, B, 1);
+        break;
+      case Instruction::Xor:
+      case Instruction::Add:
+      case Instruction::Sub:
+        if (B.Reg == KGPU::PT) {
+          R = A;
+          if (!B.Neg)
+            R.Neg = !R.Neg;
+        } else if (A.Reg == KGPU::PT) {
+          R = B;
+          if (!A.Neg)
+            R.Neg = !R.Neg;
+        } else {
+          R = combinePreds(A, B, 2);
+        }
+        break;
+      default:
+        fail("unsupported i1 binary operator in kernel '" +
+             MF->getFunction().getName() + "'");
+      }
+      Preds[BO] = R;
+      return R;
+    }
+  }
+  if (auto *Tr = dyn_cast<TruncInst>(V)) {
+    if (Tr->getType()->isIntegerTy(1)) {
+      ValueRef Src = getVal32(Tr->getOperand(0), false);
+      Register Masked = truncate32(Src.Reg, 1);
+      PredRef P = emitSetpImm(Masked, 0, 3 /*NE*/, false);
+      Preds[Tr] = P;
+      return P;
+    }
+  }
+  if (auto *SI = dyn_cast<SelectInst>(V)) {
+    if (SI->getType()->isIntegerTy(1)) {
+      PredRef C = getPred(SI->getCondition());
+      PredRef T = getPred(SI->getTrueValue());
+      PredRef F = getPred(SI->getFalseValue());
+      Register Tv = predicateToGPR(T);
+      Register Fv = predicateToGPR(F);
+      Register R = emitSel(Tv, Fv, false, C);
+      PredRef P = emitSetpImm(R, 0, 3 /*NE*/, false);
+      Preds[SI] = P;
+      return P;
+    }
+  }
+  auto VIt = Values.find(V);
+  if (VIt != Values.end()) {
+    ValueRef R = VIt->second;
+    if (R.Bits == 1 || R.Bits == 32) {
+      Register G = R.Uniform ? asGPRVal(R) : R.Reg;
+      PredRef P = emitSetpImm(G, 0, 3 /*NE*/, false);
+      Preds[V] = P;
+      return P;
+    }
+  }
+  fail("value is not a supported predicate in kernel '" +
+       MF->getFunction().getName() + "'");
+  return PredRef{};
 }
 
 void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
@@ -247,7 +494,8 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
     fail("GEP with multiple indices is not supported in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   Type *SrcTy = GEP->getSourceElementType();
-  uint64_t ElemSize = MF->getDataLayout().getTypeAllocSize(SrcTy).getFixedValue();
+  uint64_t ElemSize =
+      MF->getDataLayout().getTypeAllocSize(SrcTy).getFixedValue();
   unsigned Shift = 0;
   if (ElemSize == 1) {
     Shift = 0;
@@ -288,9 +536,11 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
     return;
   }
 
-  // A non-constant index is always materialized as a vector byte offset.
   ValueRef IV = getVal(IdxV);
-  Register IdxR = IV.Uniform ? asGPR(IdxV) : IV.Reg;
+  if (IV.Is64)
+    fail("64-bit GEP index is not supported in C07 (kernel '" +
+         MF->getFunction().getName() + "')");
+  Register IdxR = IV.Uniform ? asGPRVal(IV) : IV.Reg;
   if (Shift != 0) {
     Register Scaled = newGPR();
     MachineInstrBuilder MIB = startMI(KGPU::SHFI);
@@ -304,7 +554,6 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
 
   if (Base.Uniform) {
     if (Base.Index) {
-      // Chained GEP with two varying indices: materialize base first.
       Register BaseR = newGPR();
       MachineInstrBuilder U = startMI(KGPU::UR2R);
       U.addReg(BaseR, RegState::Define);
@@ -316,6 +565,7 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
       B.addReg(BaseR);
       B.addReg(Base.Index);
       B.addReg(KGPU::RZ);
+      B.addImm(0);
       addGuard(B);
       AddrRef NewBase{Sum, false, 0, Base.Offset, true};
       Base = NewBase;
@@ -334,6 +584,7 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
     B.addReg(Cur);
     B.addReg(Base.Index);
     B.addReg(KGPU::RZ);
+    B.addImm(0);
     addGuard(B);
     Cur = Sum;
   }
@@ -343,6 +594,7 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
   B.addReg(Cur);
   B.addReg(IdxR);
   B.addReg(KGPU::RZ);
+  B.addImm(0);
   addGuard(B);
   Addrs[GEP] = AddrRef{Sum, false, 0, Base.Offset, true};
 }
@@ -374,7 +626,7 @@ void KGPUISel::selectParamLoad(const CallInst *CI, Register Dst) {
   MIB.addReg(Dst, RegState::Define);
   MIB.addReg(KGPU::URZ);
   MIB.addImm(static_cast<int64_t>(C));
-  addGuard(MIB);
+  addUniformGuard(MIB);
 }
 
 void KGPUISel::selectIntrinsic(CallInst *CI) {
@@ -387,14 +639,14 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
       Name == "llvm.assume")
     return;
   if (Name == "llvm.expect") {
-    if (CI->getType()->isIntegerTy(32))
+    if (CI->getType()->isIntegerTy(32) || CI->getType()->isIntegerTy(64))
       Values[CI] = getVal(CI->getArgOperand(0));
     return;
   }
   if (Name == "llvm.kgpu.param.load.i32") {
     Register D = newUR();
     selectParamLoad(CI, D);
-    Values[CI] = ValueRef{D, true};
+    Values[CI] = ValueRef{D, true, Register(), false, 32};
     return;
   }
   if (Name == "llvm.kgpu.read.tid.x") {
@@ -403,18 +655,19 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     MIB.addReg(D, RegState::Define);
     MIB.addImm(0x05); // SR_TID_X
     addGuard(MIB);
-    Values[CI] = ValueRef{D, false};
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
     return;
   }
   if (Name == "llvm.kgpu.read.ctaid.x" || Name == "llvm.kgpu.read.ctaid.y" ||
       Name == "llvm.kgpu.read.ctaid.z") {
-    unsigned Sr = Name.ends_with(".y") ? 0x03 : (Name.ends_with(".z") ? 0x04 : 0x02);
+    unsigned Sr =
+        Name.ends_with(".y") ? 0x03 : (Name.ends_with(".z") ? 0x04 : 0x02);
     Register D = newUR();
     MachineInstrBuilder MIB = startMI(KGPU::S2UR);
     MIB.addReg(D, RegState::Define);
     MIB.addImm(Sr);
-    addGuard(MIB);
-    Values[CI] = ValueRef{D, true};
+    addUniformGuard(MIB);
+    Values[CI] = ValueRef{D, true, Register(), false, 32};
     return;
   }
   if (Name == "llvm.kgpu.read.ntid.x") {
@@ -423,8 +676,8 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     MIB.addReg(D, RegState::Define);
     MIB.addReg(KGPU::URZ);
     MIB.addImm(11);
-    addGuard(MIB);
-    Values[CI] = ValueRef{D, true};
+    addUniformGuard(MIB);
+    Values[CI] = ValueRef{D, true, Register(), false, 32};
     return;
   }
   if (Name == "llvm.kgpu.read.nctaid.x" ||
@@ -436,8 +689,8 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     MIB.addReg(D, RegState::Define);
     MIB.addReg(KGPU::URZ);
     MIB.addImm(C);
-    addGuard(MIB);
-    Values[CI] = ValueRef{D, true};
+    addUniformGuard(MIB);
+    Values[CI] = ValueRef{D, true, Register(), false, 32};
     return;
   }
   if (Name == "llvm.kgpu.read.laneid") {
@@ -446,7 +699,195 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     MIB.addReg(D, RegState::Define);
     MIB.addImm(0x00); // SR_LANEID
     addGuard(MIB);
-    Values[CI] = ValueRef{D, false};
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.ctpop.i32" || Name == "llvm.ctlz.i32" ||
+      Name == "llvm.cttz.i32" || Name == "llvm.bitreverse.i32") {
+    unsigned Sub = 0;
+    if (Name == "llvm.ctlz.i32")
+      Sub = 1;
+    else if (Name == "llvm.cttz.i32")
+      Sub = 4;
+    else if (Name == "llvm.bitreverse.i32")
+      Sub = 3;
+    ValueRef A = getVal32(CI->getArgOperand(0), false);
+    if (A.Uniform) {
+      unsigned USub = 8;
+      if (Sub == 1)
+        USub = 9;
+      else if (Sub == 4)
+        USub = 10;
+      else if (Sub == 3)
+        USub = 11;
+      Register D = newUR();
+      MachineInstrBuilder MIB = startMI(KGPU::ULOPI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A.Reg);
+      MIB.addImm(0);
+      MIB.addImm(USub);
+      addUniformGuard(MIB);
+      Values[CI] = ValueRef{D, true, Register(), false, 32};
+      return;
+    }
+    Register R = asGPRVal(A);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::BITOP);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(R);
+    MIB.addImm(Sub);
+    addGuard(MIB);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.bswap.i32") {
+    ValueRef A = getVal32(CI->getArgOperand(0), false);
+    Register R = asGPRVal(A);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::PRMTI);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(R);
+    MIB.addImm(0x0123);
+    addGuard(MIB);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.fshl.i32" || Name == "llvm.fshr.i32") {
+    bool Left = Name == "llvm.fshl.i32";
+    ValueRef AV = getVal32(CI->getArgOperand(0), false);
+    ValueRef BV = getVal32(CI->getArgOperand(1), false);
+    const Value *ShiftV = CI->getArgOperand(2);
+    Register A = asGPRVal(AV);
+    Register B = asGPRVal(BV);
+    Register Amt;
+    bool HaveConst = false;
+    uint32_t CAmt = 0;
+    if (auto *CSI = dyn_cast<ConstantInt>(ShiftV)) {
+      CAmt = static_cast<uint32_t>(CSI->getZExtValue()) & 31u;
+      HaveConst = true;
+    } else {
+      ValueRef SV = getVal32(ShiftV, false);
+      Amt = asGPRVal(SV);
+      Register Masked = newGPR();
+      MachineInstrBuilder M = startMI(KGPU::LOPI);
+      M.addReg(Masked, RegState::Define);
+      M.addReg(Amt);
+      M.addImm(31);
+      M.addImm(0);
+      addGuard(M);
+      Amt = Masked;
+    }
+    Register ShiftReg = Amt;
+    if (HaveConst)
+      ShiftReg = materializeConst(CAmt);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHF_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(B);
+    MIB.addReg(ShiftReg);
+    MIB.addReg(A);
+    uint64_t Sub = (Left ? 0ULL : 2ULL) | 8ULL;
+    MIB.addImm(Sub);
+    addGuard(MIB);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.smax.i32" || Name == "llvm.smin.i32" ||
+      Name == "llvm.umax.i32" || Name == "llvm.umin.i32" ||
+      Name == "llvm.smax.i16" || Name == "llvm.smin.i16" ||
+      Name == "llvm.umax.i16" || Name == "llvm.umin.i16" ||
+      Name == "llvm.smax.i8" || Name == "llvm.smin.i8" ||
+      Name == "llvm.umax.i8" || Name == "llvm.umin.i8") {
+    bool IsMax = Name.contains("max");
+    bool Signed = Name.starts_with("llvm.s");
+    unsigned BW = CI->getType()->getIntegerBitWidth();
+    Values[CI] = emitMinMax(CI->getArgOperand(0), CI->getArgOperand(1), IsMax,
+                            Signed, BW);
+    return;
+  }
+  if (Name == "llvm.smax.i64" || Name == "llvm.smin.i64" ||
+      Name == "llvm.umax.i64" || Name == "llvm.umin.i64") {
+    bool IsMax = Name.contains("max");
+    bool Signed = Name.starts_with("llvm.s");
+    ValueRef A = getVal(CI->getArgOperand(0));
+    ValueRef B = getVal(CI->getArgOperand(1));
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit min/max operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    PredRef Cmp = emitI64Compare(A, B, Signed ? (IsMax ? ICmpInst::ICMP_SGT
+                                                       : ICmpInst::ICMP_SLT)
+                                              : (IsMax ? ICmpInst::ICMP_UGT
+                                                       : ICmpInst::ICMP_ULT));
+    Values[CI] = emitI64Select(A, B, Cmp);
+    return;
+  }
+  if (Name == "llvm.kgpu.dp4a.s8" || Name == "llvm.kgpu.dp4a.u8s8") {
+    ValueRef AV = getVal32(CI->getArgOperand(0), false);
+    ValueRef BV = getVal32(CI->getArgOperand(1), false);
+    ValueRef CV = getVal32(CI->getArgOperand(2), false);
+    Register A = asGPRVal(AV);
+    Register C = asGPRVal(CV);
+    uint64_t Sub = 8ULL | (Name.ends_with("u8s8") ? 16ULL : 0ULL);
+    Register D = newGPR();
+    if (BV.Uniform && !AV.Uniform) {
+      Register B = BV.Reg;
+      MachineInstrBuilder MIB = startMI(KGPU::IMAD_UR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A);
+      MIB.addReg(B);
+      MIB.addReg(C);
+      MIB.addImm(Sub | 32);
+      addGuard(MIB);
+    } else {
+      Register B = asGPRVal(BV);
+      MachineInstrBuilder MIB = startMI(KGPU::IMAD_RR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A);
+      MIB.addReg(B);
+      MIB.addReg(C);
+      MIB.addImm(Sub);
+      addGuard(MIB);
+    }
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.prmt") {
+    ValueRef AV = getVal32(CI->getArgOperand(0), false);
+    if (auto *SC = dyn_cast<ConstantInt>(CI->getArgOperand(2))) {
+      uint32_t Selv = static_cast<uint32_t>(SC->getZExtValue()) & 0xffff;
+      if ((Selv & 0x4444u) == 0) {
+        Register A = asGPRVal(AV);
+        Register D = newGPR();
+        MachineInstrBuilder MIB = startMI(KGPU::PRMTI);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(A);
+        MIB.addImm(static_cast<int64_t>(Selv));
+        addGuard(MIB);
+        Values[CI] = ValueRef{D, false, Register(), false, 32};
+        return;
+      }
+    }
+    ValueRef BV = getVal32(CI->getArgOperand(1), false);
+    ValueRef SV = getVal32(CI->getArgOperand(2), false);
+    Register A = asGPRVal(AV);
+    Register B = asGPRVal(BV);
+    Register D = newGPR();
+    if (SV.Uniform) {
+      MachineInstrBuilder MIB = startMI(KGPU::PRMT_UR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A);
+      MIB.addReg(B);
+      MIB.addReg(SV.Reg);
+      addGuard(MIB);
+    } else {
+      MachineInstrBuilder MIB = startMI(KGPU::PRMT_R);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A);
+      MIB.addReg(B);
+      MIB.addReg(SV.Reg);
+      addGuard(MIB);
+    }
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
     return;
   }
   if (Name.starts_with("llvm.kgpu.read."))
@@ -462,72 +903,31 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
        MF->getFunction().getName() + "')");
 }
 
-KGPUISel::ValueRef KGPUISel::selectAdd(const Value *L, const Value *R) {
-  ValueRef A = getVal(L);
-  ValueRef B = getVal(R);
-  if (A.Uniform && B.Uniform) {
-    Register D = newUR();
-    MachineInstrBuilder MIB = startMI(KGPU::UIADD3);
-    MIB.addReg(D, RegState::Define);
-    MIB.addReg(A.Reg);
-    MIB.addReg(B.Reg);
-    MIB.addReg(KGPU::URZ);
-    addGuard(MIB);
-    return ValueRef{D, true};
-  }
-  if (A.Uniform != B.Uniform) {
-    Register Vec = A.Uniform ? B.Reg : A.Reg;
-    Register UR = A.Uniform ? A.Reg : B.Reg;
-    Register D = newGPR();
-    MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
-    MIB.addReg(D, RegState::Define);
-    MIB.addReg(Vec);
-    MIB.addReg(KGPU::RZ);
-    MIB.addReg(UR);
-    addGuard(MIB);
-    return ValueRef{D, false};
-  }
-  Register D = newGPR();
-  MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
-  MIB.addReg(D, RegState::Define);
-  MIB.addReg(A.Reg);
-  MIB.addReg(B.Reg);
-  MIB.addReg(KGPU::RZ);
-  addGuard(MIB);
-  return ValueRef{D, false};
-}
-
-KGPUISel::ValueRef KGPUISel::selectMul(const Value *L, const Value *R) {
-  ValueRef A = getVal(L);
-  ValueRef B = getVal(R);
-  if (A.Uniform && B.Uniform) {
-    Register D = newUR();
-    MachineInstrBuilder MIB = startMI(KGPU::UIMAD);
-    MIB.addReg(D, RegState::Define);
-    MIB.addReg(A.Reg);
-    MIB.addReg(B.Reg);
-    MIB.addReg(KGPU::URZ);
-    addGuard(MIB);
-    return ValueRef{D, true};
-  }
-  fail("vector multiply is not supported in C05 (kernel '" +
-       MF->getFunction().getName() + "')");
-  return ValueRef{};
-}
-
 Register KGPUISel::addConstantOffset(Register Base, int64_t Off) {
   if (Off == 0)
     return Base;
   if (Off < INT32_MIN || Off > INT32_MAX)
     fail("offset does not fit in 32 bits in C05 (kernel '" +
          MF->getFunction().getName() + "')");
-  Register C = materializeConst(static_cast<uint32_t>(static_cast<int32_t>(Off)));
+  if (Off >= -32768 && Off <= 32767) {
+    Register Sum = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADDI);
+    MIB.addReg(Sum, RegState::Define);
+    MIB.addReg(Base);
+    MIB.addImm(Off & 0xffff);
+    MIB.addImm(0);
+    addGuard(MIB);
+    return Sum;
+  }
+  Register C =
+      materializeConst(static_cast<uint32_t>(static_cast<int32_t>(Off)));
   Register Sum = newGPR();
   MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
   MIB.addReg(Sum, RegState::Define);
   MIB.addReg(Base);
   MIB.addReg(C);
   MIB.addReg(KGPU::RZ);
+  MIB.addImm(0);
   addGuard(MIB);
   return Sum;
 }
@@ -553,7 +953,7 @@ void KGPUISel::selectLoad(LoadInst *LI) {
     int64_t Off = A.Offset;
     if (Off % 4 != 0 || Off < -256 || Off > 252) {
       if (!Idx) {
-        Idx = materializeConst(static_cast<uint32_t>(static_cast<int32_t>(Off)));
+        Idx = materializeConst(static_cast<uint32_t>(Off));
         Off = 0;
       } else {
         Idx = addConstantOffset(Idx, Off);
@@ -570,6 +970,7 @@ void KGPUISel::selectLoad(LoadInst *LI) {
     MIB.addReg(A.Base);
     MIB.addReg(Idx);
     MIB.addImm(Off);
+    MIB.addImm(4);
     addGuard(MIB);
   } else {
     Register Addr = A.Base;
@@ -581,6 +982,7 @@ void KGPUISel::selectLoad(LoadInst *LI) {
         MIB.addReg(Addr);
         MIB.addReg(A.Index);
         MIB.addReg(KGPU::RZ);
+        MIB.addImm(0);
         addGuard(MIB);
         return Sum;
       }();
@@ -593,9 +995,10 @@ void KGPUISel::selectLoad(LoadInst *LI) {
     MIB.addReg(Dst, RegState::Define);
     MIB.addReg(Addr);
     MIB.addImm(Off);
+    MIB.addImm(4);
     addGuard(MIB);
   }
-  Values[LI] = ValueRef{Dst, false};
+  Values[LI] = ValueRef{Dst, false, Register(), false, 32};
 }
 
 void KGPUISel::selectStore(StoreInst *SI) {
@@ -620,7 +1023,7 @@ void KGPUISel::selectStore(StoreInst *SI) {
     int64_t Off = A.Offset;
     if (Off % 4 != 0 || Off < -256 || Off > 252) {
       if (!Idx) {
-        Idx = materializeConst(static_cast<uint32_t>(static_cast<int32_t>(Off)));
+        Idx = materializeConst(static_cast<uint32_t>(Off));
         Off = 0;
       } else {
         Idx = addConstantOffset(Idx, Off);
@@ -637,6 +1040,7 @@ void KGPUISel::selectStore(StoreInst *SI) {
     MIB.addReg(A.Base);
     MIB.addReg(Idx);
     MIB.addImm(Off);
+    MIB.addImm(4);
     addGuard(MIB);
   } else {
     Register Addr = A.Base;
@@ -648,6 +1052,7 @@ void KGPUISel::selectStore(StoreInst *SI) {
         MIB.addReg(Addr);
         MIB.addReg(A.Index);
         MIB.addReg(KGPU::RZ);
+        MIB.addImm(0);
         addGuard(MIB);
         return Sum;
       }();
@@ -660,56 +1065,2110 @@ void KGPUISel::selectStore(StoreInst *SI) {
     MIB.addReg(Data);
     MIB.addReg(Addr);
     MIB.addImm(Off);
+    MIB.addImm(4);
     addGuard(MIB);
   }
 }
 
-void KGPUISel::emitComparePredicate(ICmpInst *Cmp) {
-  unsigned CmpCode = 2; // EQ
-  bool Unsigned = false;
-  switch (Cmp->getPredicate()) {
-  case ICmpInst::ICMP_EQ: CmpCode = 2; Unsigned = false; break;
-  case ICmpInst::ICMP_NE: CmpCode = 3; Unsigned = false; break;
-  case ICmpInst::ICMP_ULT: CmpCode = 0; Unsigned = true; break;
-  case ICmpInst::ICMP_SLT: CmpCode = 0; Unsigned = false; break;
-  case ICmpInst::ICMP_ULE: CmpCode = 1; Unsigned = true; break;
-  case ICmpInst::ICMP_SLE: CmpCode = 1; Unsigned = false; break;
-  case ICmpInst::ICMP_UGT: CmpCode = 4; Unsigned = true; break;
-  case ICmpInst::ICMP_SGT: CmpCode = 4; Unsigned = false; break;
-  case ICmpInst::ICMP_UGE: CmpCode = 5; Unsigned = true; break;
-  case ICmpInst::ICMP_SGE: CmpCode = 5; Unsigned = false; break;
+unsigned KGPUISel::cmpCode(CmpInst::Predicate P, bool &Unsigned) const {
+  Unsigned = false;
+  switch (P) {
+  case ICmpInst::ICMP_EQ:
+    return 2;
+  case ICmpInst::ICMP_NE:
+    return 3;
+  case ICmpInst::ICMP_ULT:
+    Unsigned = true;
+    return 0;
+  case ICmpInst::ICMP_SLT:
+    return 0;
+  case ICmpInst::ICMP_ULE:
+    Unsigned = true;
+    return 1;
+  case ICmpInst::ICMP_SLE:
+    return 1;
+  case ICmpInst::ICMP_UGT:
+    Unsigned = true;
+    return 4;
+  case ICmpInst::ICMP_SGT:
+    return 4;
+  case ICmpInst::ICMP_UGE:
+    Unsigned = true;
+    return 5;
+  case ICmpInst::ICMP_SGE:
+    return 5;
   default:
-    fail("unsupported integer comparison predicate in C05 (kernel '" +
+    fail("unsupported integer comparison predicate in kernel '" +
+         MF->getFunction().getName() + "'");
+  }
+}
+
+KGPUISel::PredRef KGPUISel::emitSetp(Register A, Register B, bool BUR,
+                                     unsigned Cmp, bool Unsigned) {
+  Register D = newPred(false);
+  MachineInstrBuilder MIB = startMI(BUR ? KGPU::ISETP_UR : KGPU::ISETP_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addReg(KGPU::PT);
+  MIB.addImm(0);
+  MIB.addImm(0);
+  MIB.addImm(static_cast<int64_t>((Cmp << 1) | (BUR ? 1 : 0) |
+                                  (Unsigned ? 16 : 0)));
+  addGuard(MIB);
+  return PredRef{D, false, false};
+}
+
+KGPUISel::PredRef KGPUISel::emitSetpComb(Register A, Register B, bool BUR,
+                                         unsigned Cmp, bool Unsigned,
+                                         const PredRef &Ps, unsigned Comb) {
+  Register D = newPred(false);
+  MachineInstrBuilder MIB = startMI(BUR ? KGPU::ISETP_UR : KGPU::ISETP_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addReg(Ps.Reg);
+  MIB.addImm(Ps.Neg ? 1 : 0);
+  MIB.addImm(static_cast<int64_t>(Comb));
+  MIB.addImm(static_cast<int64_t>((Cmp << 1) | (BUR ? 1 : 0) |
+                                  (Unsigned ? 16 : 0)));
+  addGuard(MIB);
+  return PredRef{D, false, false};
+}
+
+KGPUISel::PredRef KGPUISel::emitSetpImm(Register A, int64_t Imm, unsigned Cmp,
+                                        bool Unsigned) {
+  Register D = newPred(false);
+  MachineInstrBuilder MIB = startMI(KGPU::ISETPI);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(Imm & 0xffff);
+  MIB.addImm(static_cast<int64_t>(Cmp | (Unsigned ? 8 : 0)));
+  addGuard(MIB);
+  return PredRef{D, false, false};
+}
+
+KGPUISel::PredRef KGPUISel::combinePreds(const PredRef &A, const PredRef &B,
+                                         unsigned Comb) {
+  Register GA = predicateToGPR(A);
+  Register GB = predicateToGPR(B);
+  uint32_t Lut = Comb == 0 ? 0xC0u : (Comb == 1 ? 0xFCu : 0x3Cu);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::LOP3);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(GA);
+  MIB.addReg(GB);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(static_cast<int64_t>(Lut));
+  addGuard(MIB);
+  return emitSetpImm(D, 0, 3 /*NE*/, false);
+}
+
+Register KGPUISel::emitSel(Register A, Register B, bool BUR,
+                           const PredRef &P, unsigned Comb) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(BUR ? KGPU::SEL_UR : KGPU::SEL_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addReg(P.Reg);
+  MIB.addImm(P.Neg ? 1 : 0);
+  MIB.addImm(static_cast<int64_t>(Comb));
+  addGuard(MIB);
+  return D;
+}
+
+KGPUISel::PredRef KGPUISel::emitCompare(Value *LHS, Value *RHS,
+                                        CmpInst::Predicate P) {
+  Type *Ty = LHS->getType();
+  unsigned Bits = 32;
+  if (Ty->isIntegerTy())
+    Bits = Ty->getIntegerBitWidth();
+  else if (Ty->isPointerTy())
+    Bits = 32;
+  else if (Ty->isFloatTy())
+    Bits = 32;
+
+  bool Unsigned = false;
+  unsigned Cmp = cmpCode(P, Unsigned);
+
+  if (Bits == 1) {
+    Register A = predicateToGPR(getPred(LHS));
+    Register B = predicateToGPR(getPred(RHS));
+    if (Cmp == 2)
+      return emitSetp(A, B, false, 2, false);
+    if (Cmp == 3)
+      return emitSetp(A, B, false, 3, false);
+    return emitSetp(A, B, false, Cmp, Unsigned);
+  }
+
+  if (Bits == 64) {
+    ValueRef A = getVal(LHS);
+    ValueRef B = getVal(RHS);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit comparison operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    return emitI64Compare(A, B, P);
+  }
+
+  bool SignedExt = !Unsigned && Cmp != 2 && Cmp != 3;
+  auto EffectiveConst = [&](const ConstantInt *C, int32_t &Out) {
+    int32_t Val = SignedExt ? static_cast<int32_t>(C->getSExtValue())
+                            : static_cast<int32_t>(
+                                  static_cast<uint32_t>(C->getZExtValue()));
+    int32_t Enc = static_cast<int16_t>(Val);
+    if (Enc != Val)
+      return false;
+    Out = Enc;
+    return true;
+  };
+  auto *CR = dyn_cast<ConstantInt>(RHS);
+  auto *CL = dyn_cast<ConstantInt>(LHS);
+  int32_t ExtC = 0;
+  if (CR && EffectiveConst(CR, ExtC)) {
+    ValueRef A = getVal32(LHS, SignedExt);
+    Register AG = asGPRVal(A);
+    return emitSetpImm(AG, ExtC, Cmp, Unsigned);
+  }
+  if (CL && EffectiveConst(CL, ExtC)) {
+    ValueRef B = getVal32(RHS, SignedExt);
+    Register BG = asGPRVal(B);
+    CmpInst::Predicate Swapped = ICmpInst::getSwappedPredicate(P);
+    bool SU = false;
+    unsigned SC = cmpCode(Swapped, SU);
+    return emitSetpImm(BG, ExtC, SC, SU);
+  }
+  ValueRef A = getVal32(LHS, SignedExt);
+  ValueRef B = getVal32(RHS, SignedExt);
+  Register AG = asGPRVal(A);
+  if (B.Uniform) {
+    return emitSetp(AG, B.Reg, true, Cmp, Unsigned);
+  }
+  Register BG = asGPRVal(B);
+  return emitSetp(AG, BG, false, Cmp, Unsigned);
+}
+
+void KGPUISel::emitComparePredicate(ICmpInst *Cmp, bool Uniform) {
+  (void)Uniform;
+  PredRef P = emitCompare(Cmp->getOperand(0), Cmp->getOperand(1),
+                          Cmp->getPredicate());
+  Preds[Cmp] = P;
+}
+
+KGPUISel::ValueRef KGPUISel::emitAdd32(ValueRef A, ValueRef B) {
+  if (A.Uniform && B.Uniform) {
+    Register D = newUR();
+    MachineInstrBuilder MIB = startMI(KGPU::UIADD3);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::URZ);
+    MIB.addImm(0);
+    addUniformGuard(MIB);
+    return ValueRef{D, true, Register(), false, 32};
+  }
+  if (A.Uniform != B.Uniform) {
+    Register Vec = A.Uniform ? asGPRVal(B) : asGPRVal(A);
+    Register UR = A.Uniform ? A.Reg : B.Reg;
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(Vec);
+    MIB.addReg(KGPU::RZ);
+    MIB.addReg(UR);
+    MIB.addImm(1); // src2 UR
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  Register AG = asGPRVal(A);
+  Register BG = asGPRVal(B);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(AG);
+  MIB.addReg(BG);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(0);
+  addGuard(MIB);
+  return ValueRef{D, false, Register(), false, 32};
+}
+
+KGPUISel::ValueRef KGPUISel::emitSub32(ValueRef A, ValueRef B) {
+  if (A.Uniform && B.Uniform) {
+    Register D = newUR();
+    MachineInstrBuilder MIB = startMI(KGPU::UIADD3);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::URZ);
+    MIB.addImm(4); // neg rb
+    addUniformGuard(MIB);
+    return ValueRef{D, true, Register(), false, 32};
+  }
+  if (A.Uniform && !B.Uniform) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::RZ);
+    MIB.addReg(A.Reg);
+    MIB.addImm(1 | 2); // src2 UR, neg ra
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  if (!A.Uniform && B.Uniform) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(KGPU::RZ);
+    MIB.addReg(B.Reg);
+    MIB.addImm(1 | 8); // src2 UR, neg c
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  Register AG = asGPRVal(A);
+  Register BG = asGPRVal(B);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(AG);
+  MIB.addReg(BG);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(4); // neg rb
+  addGuard(MIB);
+  return ValueRef{D, false, Register(), false, 32};
+}
+
+KGPUISel::ValueRef KGPUISel::emitMul32(ValueRef A, ValueRef B, bool High,
+                                       bool Signed) {
+  uint64_t Sub = (High ? 2ULL : 0ULL) | (Signed ? 0ULL : 4ULL);
+  if (A.Uniform && B.Uniform) {
+    Register D = newUR();
+    MachineInstrBuilder MIB = startMI(KGPU::UIMAD);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::URZ);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addUniformGuard(MIB);
+    return ValueRef{D, true, Register(), false, 32};
+  }
+  Register D = newGPR();
+  if (A.Uniform && !B.Uniform) {
+    MachineInstrBuilder MIB = startMI(KGPU::IMAD_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(B.Reg);
+    MIB.addReg(A.Reg);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(static_cast<int64_t>(Sub | (1ULL << 5)));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  if (!A.Uniform && B.Uniform) {
+    MachineInstrBuilder MIB = startMI(KGPU::IMAD_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(static_cast<int64_t>(Sub | (1ULL << 5)));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  Register AG = asGPRVal(A);
+  Register BG = asGPRVal(B);
+  MachineInstrBuilder MIB = startMI(KGPU::IMAD_RR);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(AG);
+  MIB.addReg(BG);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(static_cast<int64_t>(Sub));
+  addGuard(MIB);
+  return ValueRef{D, false, Register(), false, 32};
+}
+
+KGPUISel::ValueRef KGPUISel::emitBitwise32(ValueRef A, ValueRef B,
+                                           unsigned OpKind) {
+  uint32_t Lut = 0;
+  for (unsigned i = 0; i < 8; ++i) {
+    unsigned av = (i >> 2) & 1, bv = (i >> 1) & 1;
+    unsigned v = OpKind == 0 ? (av & bv) : (OpKind == 1 ? (av | bv) : (av ^ bv));
+    if (v)
+      Lut |= (1u << i);
+  }
+  if (A.Uniform && B.Uniform) {
+    Register D = newUR();
+    MachineInstrBuilder MIB = startMI(KGPU::ULOP3);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::URZ);
+    MIB.addImm(static_cast<int64_t>(Lut));
+    addUniformGuard(MIB);
+    return ValueRef{D, true, Register(), false, 32};
+  }
+  Register AG = asGPRVal(A);
+  Register BG = asGPRVal(B);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::LOP3);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(AG);
+  MIB.addReg(BG);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(static_cast<int64_t>(Lut));
+  addGuard(MIB);
+  return ValueRef{D, false, Register(), false, 32};
+}
+
+KGPUISel::ValueRef KGPUISel::emitShift32(ValueRef A, ValueRef B,
+                                         bool ShiftUniform, uint32_t CAmt,
+                                         unsigned Kind, bool HaveConst) {
+  if (HaveConst && CAmt < 32) {
+    if (A.Uniform) {
+      Register D = newUR();
+      MachineInstrBuilder MIB = startMI(KGPU::ULOPI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A.Reg);
+      MIB.addImm(static_cast<int64_t>(CAmt));
+      MIB.addImm(static_cast<int64_t>(Kind == 0 ? 3 : (Kind == 1 ? 4 : 5)));
+      addUniformGuard(MIB);
+      return ValueRef{D, true, Register(), false, 32};
+    }
+    Register AG = asGPRVal(A);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(AG);
+    MIB.addImm(static_cast<int64_t>(CAmt));
+    MIB.addImm(static_cast<int64_t>(Kind));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  if (HaveConst) {
+    B = ValueRef{materializeConst(CAmt), false, Register(), false, 32};
+    ShiftUniform = false;
+  }
+  Register AG = asGPRVal(A);
+  if (ShiftUniform) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHF_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(AG);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(static_cast<int64_t>(1 | (Kind << 1)));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  Register BG = asGPRVal(B);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::SHF_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(AG);
+  MIB.addReg(BG);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(static_cast<int64_t>(Kind << 1));
+  addGuard(MIB);
+  return ValueRef{D, false, Register(), false, 32};
+}
+
+KGPUISel::ValueRef KGPUISel::emitMinMax32(ValueRef A, ValueRef B, bool IsMax,
+                                          bool Signed) {
+  Register AG = asGPRVal(A);
+  uint64_t Sub = (IsMax ? 2ULL : 0ULL) | (Signed ? 0ULL : 4ULL);
+  if (B.Uniform) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IMNMX_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(AG);
+    MIB.addReg(B.Reg);
+    MIB.addImm(static_cast<int64_t>(Sub | 1ULL));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+  Register BG = asGPRVal(B);
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::IMNMX_R);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(AG);
+  MIB.addReg(BG);
+  MIB.addImm(static_cast<int64_t>(Sub));
+  addGuard(MIB);
+  return ValueRef{D, false, Register(), false, 32};
+}
+
+KGPUISel::ValueRef KGPUISel::emitUDivRem32(ValueRef A, ValueRef B, bool Rem,
+                                           bool Signed) {
+  Register AG = asGPRVal(A);
+  Register BG = asGPRVal(B);
+  Register One = materializeConst(1);
+  Register SignAReg = KGPU::RZ;
+  Register SignQReg = KGPU::RZ;
+  if (Signed) {
+    PredRef PA = emitSetp(AG, KGPU::RZ, false, 0, false);
+    PredRef PB = emitSetp(BG, KGPU::RZ, false, 0, false);
+    SignAReg = predicateToGPR(PA);
+    Register SignBReg = predicateToGPR(PB);
+    Register NegA = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(NegA, RegState::Define);
+      MIB.addReg(AG);
+      MIB.addReg(KGPU::RZ);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(2); // neg ra
+      addGuard(MIB);
+    }
+    AG = emitSel(NegA, AG, false, PA);
+    Register NegB = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(NegB, RegState::Define);
+      MIB.addReg(BG);
+      MIB.addReg(KGPU::RZ);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(2);
+      addGuard(MIB);
+    }
+    BG = emitSel(NegB, BG, false, PB);
+    Register Xor = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::LOP3);
+      MIB.addReg(Xor, RegState::Define);
+      MIB.addReg(SignAReg);
+      MIB.addReg(SignBReg);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(0x3C);
+      addGuard(MIB);
+    }
+    SignQReg = Xor;
+  }
+  Register Q = KGPU::RZ;
+  Register R = KGPU::RZ;
+  Register CurA = AG;
+  for (unsigned i = 0; i < 32; ++i) {
+    Register Bit = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(Bit, RegState::Define);
+      MIB.addReg(CurA);
+      MIB.addImm(31);
+      MIB.addImm(1);
+      addGuard(MIB);
+    }
+    Register NA = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(NA, RegState::Define);
+      MIB.addReg(CurA);
+      MIB.addImm(1);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    Register Rsh = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(Rsh, RegState::Define);
+      MIB.addReg(R);
+      MIB.addImm(1);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    Register Nr = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(Nr, RegState::Define);
+      MIB.addReg(Rsh);
+      MIB.addReg(Bit);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    Register Diff = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(Diff, RegState::Define);
+      MIB.addReg(Nr);
+      MIB.addReg(BG);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(4);
+      addGuard(MIB);
+    }
+    PredRef Ge = emitSetp(Nr, BG, false, 5, true);
+    Register NewR = emitSel(Diff, Nr, false, Ge);
+    Register QB = emitSel(One, Register(KGPU::RZ), false, Ge);
+    Register Qsh = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(Qsh, RegState::Define);
+      MIB.addReg(Q);
+      MIB.addImm(1);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    Register NQ = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(NQ, RegState::Define);
+      MIB.addReg(Qsh);
+      MIB.addReg(QB);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    CurA = NA;
+    R = NewR;
+    Q = NQ;
+  }
+  if (Signed) {
+    Register SignSel = Rem ? SignAReg : SignQReg;
+    PredRef NegP = emitSetp(SignSel, KGPU::RZ, false, 3, false);
+    Register V = Rem ? R : Q;
+    Register NegV = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(NegV, RegState::Define);
+      MIB.addReg(V);
+      MIB.addReg(KGPU::RZ);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(2);
+      addGuard(MIB);
+    }
+    Register Res = emitSel(NegV, V, false, NegP);
+    return ValueRef{Res, false, Register(), false, 32};
+  }
+  return ValueRef{Rem ? R : Q, false, Register(), false, 32};
+}
+
+
+static bool isUniformIR(const Value *V) {
+  if (isa<Constant>(V))
+    return true;
+  if (const auto *CI = dyn_cast<CallInst>(V)) {
+    if (const Function *F = CI->getCalledFunction()) {
+      StringRef N = F->getName();
+      if (N.starts_with("llvm.kgpu.param.load") ||
+          N == "llvm.kgpu.read.ctaid.x" || N == "llvm.kgpu.read.ctaid.y" ||
+          N == "llvm.kgpu.read.ctaid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.nctaid.x" ||
+          N == "llvm.kgpu.read.nctaid.y" ||
+          N == "llvm.kgpu.read.nctaid.z")
+        return true;
+    }
+    return false;
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(V))
+    return isUniformIR(BO->getOperand(0)) && isUniformIR(BO->getOperand(1));
+  if (const auto *Cast = dyn_cast<CastInst>(V))
+    return isUniformIR(Cast->getOperand(0));
+  if (const auto *Sel = dyn_cast<SelectInst>(V))
+    return isUniformIR(Sel->getCondition()) &&
+           isUniformIR(Sel->getTrueValue()) &&
+           isUniformIR(Sel->getFalseValue());
+  return false;
+}
+
+namespace {
+
+bool matchScaleVal(const Value *V, int &ScaleCode, const Value *&Base) {
+  if (const auto *Sh = dyn_cast<BinaryOperator>(V)) {
+    if (Sh->getOpcode() == Instruction::Shl) {
+    if (auto *C = dyn_cast<ConstantInt>(Sh->getOperand(1))) {
+      unsigned K = static_cast<unsigned>(C->getZExtValue());
+      if (K == 1 || K == 2 || K == 4) {
+        ScaleCode = K == 1 ? 1 : (K == 2 ? 2 : 3);
+        Base = Sh->getOperand(0);
+        return true;
+      }
+    }
+    }
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(V)) {
+    if (BO->getOpcode() == Instruction::Mul) {
+      for (unsigned i = 0; i < 2; ++i) {
+        if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(i))) {
+          unsigned K = static_cast<unsigned>(C->getZExtValue());
+          if (K == 2 || K == 4 || K == 16) {
+            ScaleCode = K == 2 ? 1 : (K == 4 ? 2 : 3);
+            Base = BO->getOperand(1 - i);
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+KGPUISel::ValueRef KGPUISel::emitAdd(Value *L, Value *R, unsigned Bits) {
+  if (Bits < 32) {
+    ValueRef A = getVal32(L, false);
+    ValueRef B = getVal32(R, false);
+    ValueRef S = emitAdd32(A, B);
+    Register D = truncate32(S.Reg, Bits);
+    return ValueRef{D, S.Uniform, Register(), false, Bits};
+  }
+  if (Bits == 64) {
+    ValueRef A = getVal(L);
+    ValueRef B = getVal(R);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit add operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    return emitI64Add(A, B, false);
+  }
+  if (Bits != 32)
+    fail("unsupported integer add width " + Twine(Bits) + " in kernel '" +
+         MF->getFunction().getName() + "'");
+
+  int Code = 0;
+  const Value *Base = nullptr;
+  auto MatchScaled = [&](Value *V) {
+    if (Values.count(V))
+      return false;
+    if (!V->hasOneUse())
+      return false;
+    return matchScaleVal(V, Code, Base);
+  };
+  auto ScaledAdd = [&](Value *Other, const Value *SBase, int SCode) {
+    ValueRef O = getVal32(Other, false);
+    ValueRef B = getVal32(SBase, false);
+    uint64_t Sub = static_cast<uint64_t>(SCode) << 4;
+    if (O.Uniform && B.Uniform) {
+      Register D = newUR();
+      MachineInstrBuilder MIB = startMI(KGPU::UIADD3);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(O.Reg);
+      MIB.addReg(B.Reg);
+      MIB.addReg(KGPU::URZ);
+      MIB.addImm(static_cast<int64_t>(Sub));
+      addUniformGuard(MIB);
+      return ValueRef{D, true, Register(), false, 32};
+    }
+    if (O.Uniform && !B.Uniform) {
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(KGPU::RZ);
+      MIB.addReg(B.Reg);
+      MIB.addReg(O.Reg);
+      MIB.addImm(static_cast<int64_t>(1 | Sub));
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+    Register OG = asGPRVal(O);
+    Register BG = asGPRVal(B);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(OG);
+    MIB.addReg(BG);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  };
+
+  if (MatchScaled(R))
+    return ScaledAdd(L, Base, Code);
+  if (MatchScaled(L))
+    return ScaledAdd(R, Base, Code);
+
+  auto TryFuseMad = [&](Value *V, Value *Other, ValueRef &Out) -> bool {
+    auto *Mul = dyn_cast<BinaryOperator>(V);
+    if (!Mul || Mul->getOpcode() != Instruction::Mul)
+      return false;
+    if (Values.count(V) || !V->hasOneUse())
+      return false;
+    ValueRef A = getVal32(Mul->getOperand(0), false);
+    ValueRef B = getVal32(Mul->getOperand(1), false);
+    if (A.Uniform && B.Uniform) {
+      ValueRef M = emitMul32(A, B, false, false);
+      Values[V] = M;
+      return false;
+    }
+    ValueRef C = getVal32(Other, false);
+    if (A.Uniform && B.Uniform && C.Uniform) {
+      Register D = newUR();
+      MachineInstrBuilder MIB = startMI(KGPU::UIMAD);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A.Reg);
+      MIB.addReg(B.Reg);
+      MIB.addReg(C.Reg);
+      MIB.addImm(0);
+      addUniformGuard(MIB);
+      Out = ValueRef{D, true, Register(), false, 32};
+      return true;
+    }
+    Register AG = asGPRVal(A);
+    Register BG = asGPRVal(B);
+    Register CG = asGPRVal(C);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IMAD_RR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(AG);
+    MIB.addReg(BG);
+    MIB.addReg(CG);
+    MIB.addImm(0);
+    addGuard(MIB);
+    Out = ValueRef{D, false, Register(), false, 32};
+    return true;
+  };
+
+  ValueRef Fused;
+  if (TryFuseMad(R, L, Fused)) {
+    Values[R] = Fused;
+    return Fused;
+  }
+  if (TryFuseMad(L, R, Fused)) {
+    Values[L] = Fused;
+    return Fused;
+  }
+
+  const ConstantInt *CL = dyn_cast<ConstantInt>(L);
+  const ConstantInt *CR = dyn_cast<ConstantInt>(R);
+  if (CL || CR) {
+    const ConstantInt *C = CR ? CR : CL;
+    Value *Other = CR ? L : R;
+    uint32_t Raw = static_cast<uint32_t>(C->getZExtValue());
+    int32_t CS = static_cast<int32_t>(Raw);
+    if (CS >= -32768 && CS <= 32767) {
+      ValueRef O = getVal32(Other, false);
+      if (O.Uniform) {
+        Register D = newUR();
+        MachineInstrBuilder MIB = startMI(KGPU::UIADDI);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(O.Reg);
+        MIB.addImm(static_cast<int64_t>(CS & 0xffff));
+        MIB.addImm(0);
+        addUniformGuard(MIB);
+        return ValueRef{D, true, Register(), false, 32};
+      }
+      Register OG = asGPRVal(O);
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IADDI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(OG);
+      MIB.addImm(static_cast<int64_t>(CS & 0xffff));
+      MIB.addImm(0);
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+  }
+
+  if ((CL || CR)) {
+    if (CL && !CR) {
+      ValueRef B = getVal32(R, false);
+      if (B.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CL->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitAdd32(U, B);
+      }
+    } else if (CR && !CL) {
+      ValueRef A = getVal32(L, false);
+      if (A.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CR->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitAdd32(A, U);
+      }
+    }
+  }
+  ValueRef A = getVal32(L, false);
+  ValueRef B = getVal32(R, false);
+  return emitAdd32(A, B);
+}
+
+KGPUISel::ValueRef KGPUISel::emitSub(Value *L, Value *R, unsigned Bits) {
+  if (Bits < 32) {
+    ValueRef A = getVal32(L, false);
+    ValueRef B = getVal32(R, false);
+    ValueRef S = emitSub32(A, B);
+    Register D = truncate32(S.Reg, Bits);
+    return ValueRef{D, S.Uniform, Register(), false, Bits};
+  }
+  if (Bits == 64) {
+    ValueRef A = getVal(L);
+    ValueRef B = getVal(R);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit sub operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    return emitI64Add(A, B, true);
+  }
+  if (Bits != 32)
+    fail("unsupported integer sub width " + Twine(Bits) + " in kernel '" +
+         MF->getFunction().getName() + "'");
+
+  int Code = 0;
+  const Value *Base = nullptr;
+  auto MatchScaled = [&](Value *V) {
+    if (Values.count(V))
+      return false;
+    if (!V->hasOneUse())
+      return false;
+    return matchScaleVal(V, Code, Base);
+  };
+  auto ScaledSub = [&](Value *Left, int SCode, const Value *SBase) {
+    ValueRef LV = getVal32(Left, false);
+    ValueRef BV = getVal32(SBase, false);
+    uint64_t Sub = 4ULL | (static_cast<uint64_t>(SCode) << 4);
+    if (LV.Uniform && BV.Uniform) {
+      Register D = newUR();
+      MachineInstrBuilder MIB = startMI(KGPU::UIADD3);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(LV.Reg);
+      MIB.addReg(BV.Reg);
+      MIB.addReg(KGPU::URZ);
+      MIB.addImm(static_cast<int64_t>(Sub));
+      addUniformGuard(MIB);
+      return ValueRef{D, true, Register(), false, 32};
+    }
+    if (LV.Uniform) {
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(KGPU::RZ);
+      MIB.addReg(BV.Reg);
+      MIB.addReg(LV.Reg);
+      MIB.addImm(static_cast<int64_t>(1 | Sub));
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+    Register LG = asGPRVal(LV);
+    Register BG = asGPRVal(BV);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(LG);
+    MIB.addReg(BG);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  };
+  if (MatchScaled(R))
+    return ScaledSub(L, Code, Base);
+  if (MatchScaled(L)) {
+    ValueRef RV = getVal32(R, false);
+    ValueRef BV = getVal32(Base, false);
+    uint64_t Sub = 2ULL | (static_cast<uint64_t>(Code) << 4);
+    if (RV.Uniform && BV.Uniform) {
+      Register D = newUR();
+      MachineInstrBuilder MIB = startMI(KGPU::UIADD3);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(RV.Reg);
+      MIB.addReg(BV.Reg);
+      MIB.addReg(KGPU::URZ);
+      MIB.addImm(static_cast<int64_t>(Sub));
+      addUniformGuard(MIB);
+      return ValueRef{D, true, Register(), false, 32};
+    }
+    if (RV.Uniform) {
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_UR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(KGPU::RZ);
+      MIB.addReg(BV.Reg);
+      MIB.addReg(RV.Reg);
+      MIB.addImm(static_cast<int64_t>(1 | 8 | (static_cast<uint64_t>(Code) << 4)));
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+    Register RG = asGPRVal(RV);
+    Register BG = asGPRVal(BV);
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(RG);
+    MIB.addReg(BG);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addGuard(MIB);
+    return ValueRef{D, false, Register(), false, 32};
+  }
+
+  const ConstantInt *CL = dyn_cast<ConstantInt>(L);
+  const ConstantInt *CR = dyn_cast<ConstantInt>(R);
+  if (CL) {
+    int32_t CS = static_cast<int32_t>(CL->getZExtValue());
+    if (CS >= -32768 && CS <= 32767) {
+      ValueRef O = getVal32(R, false);
+      if (O.Uniform) {
+        Register D = newUR();
+        MachineInstrBuilder MIB = startMI(KGPU::UIADDI);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(O.Reg);
+        MIB.addImm(static_cast<int64_t>(CS & 0xffff));
+        MIB.addImm(1);
+        addUniformGuard(MIB);
+        return ValueRef{D, true, Register(), false, 32};
+      }
+      Register OG = asGPRVal(O);
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IADDI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(OG);
+      MIB.addImm(static_cast<int64_t>(CS & 0xffff));
+      MIB.addImm(1);
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+  }
+  if (CR) {
+    int32_t CS = static_cast<int32_t>(CR->getZExtValue());
+    int64_t NegC = -static_cast<int64_t>(CS);
+    if (NegC >= -32768 && NegC <= 32767) {
+      ValueRef O = getVal32(L, false);
+      if (O.Uniform) {
+        Register D = newUR();
+        MachineInstrBuilder MIB = startMI(KGPU::UIADDI);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(O.Reg);
+        MIB.addImm(static_cast<int64_t>(NegC & 0xffff));
+        MIB.addImm(0);
+        addUniformGuard(MIB);
+        return ValueRef{D, true, Register(), false, 32};
+      }
+      Register OG = asGPRVal(O);
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IADDI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(OG);
+      MIB.addImm(static_cast<int64_t>(NegC & 0xffff));
+      MIB.addImm(0);
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+  }
+  if ((CL || CR)) {
+    if (CL && !CR) {
+      ValueRef B = getVal32(R, false);
+      if (B.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CL->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitSub32(U, B);
+      }
+    } else if (CR && !CL) {
+      ValueRef A = getVal32(L, false);
+      if (A.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CR->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitSub32(A, U);
+      }
+    }
+  }
+  ValueRef A = getVal32(L, false);
+  ValueRef B = getVal32(R, false);
+  return emitSub32(A, B);
+}
+
+KGPUISel::ValueRef KGPUISel::emitMul(Value *L, Value *R, unsigned Bits,
+                                     bool High, bool Signed) {
+  if (Bits < 32) {
+    ValueRef A = getVal32(L, false);
+    ValueRef B = getVal32(R, false);
+    ValueRef P = emitMul32(A, B, High, Signed);
+    Register D = truncate32(P.Reg, Bits);
+    return ValueRef{D, P.Uniform, Register(), false, Bits};
+  }
+  if (Bits == 64) {
+    ValueRef A = getVal(L);
+    ValueRef B = getVal(R);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit mul operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    return emitI64Mul(A, B);
+  }
+  if (Bits != 32)
+    fail("unsupported integer mul width " + Twine(Bits) + " in kernel '" +
+         MF->getFunction().getName() + "'");
+
+  const ConstantInt *CL = dyn_cast<ConstantInt>(L);
+  const ConstantInt *CR = dyn_cast<ConstantInt>(R);
+  if (CL || CR) {
+    const ConstantInt *C = CR ? CR : CL;
+    Value *Other = CR ? L : R;
+    uint32_t Raw = static_cast<uint32_t>(C->getZExtValue());
+    int32_t CS = static_cast<int32_t>(Raw);
+    bool FitsS16 = CS >= -32768 && CS <= 32767;
+    bool FitsU16 = Raw <= 65535;
+    bool Usable = High ? (Signed ? FitsS16 : FitsU16) : (FitsS16 || FitsU16);
+    if (Usable) {
+      bool UseUnsigned = High ? !Signed : !FitsS16;
+      int64_t Imm = UseUnsigned ? static_cast<int64_t>(Raw)
+                                : static_cast<int64_t>(CS & 0xffff);
+      uint64_t Sub = (High ? 1ULL : 0ULL) | (UseUnsigned ? 2ULL : 0ULL);
+      ValueRef O = getVal32(Other, false);
+      if (O.Uniform) {
+        Register D = newUR();
+        MachineInstrBuilder MIB = startMI(KGPU::UIMULI);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(O.Reg);
+        MIB.addImm(Imm);
+        MIB.addImm(static_cast<int64_t>(Sub));
+        addUniformGuard(MIB);
+        return ValueRef{D, true, Register(), false, 32};
+      }
+      Register OG = asGPRVal(O);
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IMULI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(OG);
+      MIB.addImm(Imm);
+      MIB.addImm(static_cast<int64_t>(Sub));
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+  }
+  if ((CL || CR)) {
+    if (CL && !CR) {
+      ValueRef B = getVal32(R, false);
+      if (B.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CL->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitMul32(U, B, High, Signed);
+      }
+    } else if (CR && !CL) {
+      ValueRef A = getVal32(L, false);
+      if (A.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CR->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitMul32(A, U, High, Signed);
+      }
+    }
+  }
+  ValueRef A = getVal32(L, false);
+  ValueRef B = getVal32(R, false);
+  return emitMul32(A, B, High, Signed);
+}
+
+KGPUISel::ValueRef KGPUISel::emitUDivRem(Value *L, Value *R, unsigned Bits,
+                                         bool Rem, bool Signed) {
+  if (Bits < 32) {
+    ValueRef A = getVal32(L, Signed);
+    ValueRef B = getVal32(R, Signed);
+    ValueRef Q = emitUDivRem32(A, B, Rem, Signed);
+    Register D = truncate32(Q.Reg, Bits);
+    return ValueRef{D, false, Register(), false, Bits};
+  }
+  if (Bits == 64) {
+    ValueRef A = getVal(L);
+    ValueRef B = getVal(R);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit div operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    return emitI64UDivRem(A, B, Rem, Signed);
+  }
+  if (Bits != 32)
+    fail("unsupported integer division width " + Twine(Bits) + " in kernel '" +
+         MF->getFunction().getName() + "'");
+  ValueRef A = getVal32(L, Signed);
+  ValueRef B = getVal32(R, Signed);
+  return emitUDivRem32(A, B, Rem, Signed);
+}
+
+KGPUISel::ValueRef KGPUISel::emitShift(BinaryOperator *BO) {
+  unsigned Bits = BO->getType()->getIntegerBitWidth();
+  unsigned Kind = BO->getOpcode() == Instruction::Shl
+                      ? 0
+                      : (BO->getOpcode() == Instruction::LShr ? 1 : 2);
+  Value *AmtV = BO->getOperand(1);
+  ConstantInt *CA = dyn_cast<ConstantInt>(AmtV);
+  bool HaveConst = CA != nullptr;
+  uint32_t CAmt = HaveConst ? static_cast<uint32_t>(CA->getZExtValue()) : 0;
+  if (Bits == 64) {
+    ValueRef A = getVal(BO->getOperand(0));
+    if (!A.Is64)
+      fail("64-bit shift operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    if (HaveConst)
+      return emitI64ShiftConst(A, CAmt, Kind);
+    ValueRef RawAmt = getVal(AmtV);
+    if (RawAmt.Is64) {
+      ValueRef Amt32{RawAmt.Reg, false, Register(), false, 32};
+      return emitI64Shift(A, Amt32, false, CAmt, false, Kind);
+    }
+    ValueRef Amt = getVal32(AmtV, false);
+    return emitI64Shift(A, Amt, Amt.Uniform, CAmt, false, Kind);
+  }
+  bool SignedA = Kind == 2;
+  ValueRef A = getVal32(BO->getOperand(0), SignedA);
+  if (Bits < 32) {
+    ValueRef B;
+    bool BUniform = false;
+    if (!HaveConst) {
+      B = getVal32(AmtV, false);
+      BUniform = B.Uniform;
+    }
+    ValueRef S = emitShift32(A, B, BUniform, CAmt, Kind, HaveConst);
+    Register D = truncate32(S.Reg, Bits);
+    return ValueRef{D, S.Uniform, Register(), false, Bits};
+  }
+  ValueRef B;
+  bool BUniform = false;
+  if (!HaveConst) {
+    B = getVal32(AmtV, false);
+    BUniform = B.Uniform;
+  }
+  return emitShift32(A, B, BUniform, CAmt, Kind, HaveConst);
+}
+
+KGPUISel::ValueRef KGPUISel::emitLogical(BinaryOperator *BO) {
+  unsigned Bits = BO->getType()->getIntegerBitWidth();
+  unsigned OpKind = BO->getOpcode() == Instruction::And
+                        ? 0
+                        : (BO->getOpcode() == Instruction::Or ? 1 : 2);
+  Value *L = BO->getOperand(0);
+  Value *R = BO->getOperand(1);
+  if (Bits == 64) {
+    ValueRef A = getVal(L);
+    ValueRef B = getVal(R);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit logical operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    return emitI64Logical(A, B, OpKind);
+  }
+  if (Bits == 32) {
+    const ConstantInt *CL = dyn_cast<ConstantInt>(L);
+    const ConstantInt *CR = dyn_cast<ConstantInt>(R);
+    const ConstantInt *C = CL ? CL : CR;
+    Value *Other = CL ? R : L;
+    if (C) {
+      uint32_t Raw = static_cast<uint32_t>(C->getZExtValue());
+      if (BO->getOpcode() == Instruction::Xor && Raw == 0xFFFFFFFFu) {
+        ValueRef O = getVal32(Other, false);
+        if (O.Uniform) {
+          Register D = newUR();
+          MachineInstrBuilder MIB = startMI(KGPU::ULOP3);
+          MIB.addReg(D, RegState::Define);
+          MIB.addReg(O.Reg);
+          MIB.addReg(KGPU::URZ);
+          MIB.addReg(KGPU::URZ);
+          MIB.addImm(0x0F);
+          addUniformGuard(MIB);
+          return ValueRef{D, true, Register(), false, 32};
+        }
+        Register OG = asGPRVal(O);
+        Register D = newGPR();
+        MachineInstrBuilder MIB = startMI(KGPU::LOP3);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(OG);
+        MIB.addReg(KGPU::RZ);
+        MIB.addReg(KGPU::RZ);
+        MIB.addImm(0x0F);
+        addGuard(MIB);
+        return ValueRef{D, false, Register(), false, 32};
+      }
+      if (Raw <= 0xFFFFu || (Raw >> 16) == 0xFFFFu) {
+        unsigned Sub = 0;
+        uint32_t Imm = 0;
+        if (BO->getOpcode() == Instruction::And) {
+          if (Raw <= 0xFFFFu) {
+            Sub = 0;
+            Imm = Raw;
+          } else {
+            Sub = 3;
+            Imm = (~Raw) & 0xFFFFu;
+          }
+        } else if (BO->getOpcode() == Instruction::Or && Raw <= 0xFFFFu) {
+          Sub = 1;
+          Imm = Raw;
+        } else if (BO->getOpcode() == Instruction::Xor && Raw <= 0xFFFFu) {
+          Sub = 2;
+          Imm = Raw;
+        } else {
+          goto GenericLogical;
+        }
+        ValueRef O = getVal32(Other, false);
+        if (O.Uniform && Sub <= 2) {
+          Register D = newUR();
+          MachineInstrBuilder MIB = startMI(KGPU::ULOPI);
+          MIB.addReg(D, RegState::Define);
+          MIB.addReg(O.Reg);
+          MIB.addImm(static_cast<int64_t>(Imm));
+          MIB.addImm(static_cast<int64_t>(Sub));
+          addUniformGuard(MIB);
+          return ValueRef{D, true, Register(), false, 32};
+        }
+        if (O.Uniform) {
+          ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+          return emitBitwise32(O, U, OpKind);
+        }
+        Register OG = asGPRVal(O);
+        Register D = newGPR();
+        MachineInstrBuilder MIB = startMI(KGPU::LOPI);
+        MIB.addReg(D, RegState::Define);
+        MIB.addReg(OG);
+        MIB.addImm(static_cast<int64_t>(Imm));
+        MIB.addImm(static_cast<int64_t>(Sub));
+        addGuard(MIB);
+        return ValueRef{D, false, Register(), false, 32};
+      }
+    }
+  GenericLogical:;
+  }
+  if (Bits == 32) {
+    const ConstantInt *CL = dyn_cast<ConstantInt>(L);
+    const ConstantInt *CR = dyn_cast<ConstantInt>(R);
+    if (CL && !CR) {
+      ValueRef O = getVal32(R, false);
+      if (O.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CL->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitBitwise32(O, U, OpKind);
+      }
+    } else if (CR && !CL) {
+      ValueRef O = getVal32(L, false);
+      if (O.Uniform) {
+        uint32_t Raw = static_cast<uint32_t>(CR->getZExtValue());
+        ValueRef U{materializeURConst(Raw), true, Register(), false, 32};
+        return emitBitwise32(O, U, OpKind);
+      }
+    }
+  }
+  ValueRef A = getVal32(L, false);
+  ValueRef B = getVal32(R, false);
+  ValueRef Res = emitBitwise32(A, B, OpKind);
+  if (Bits < 32) {
+    Register D = truncate32(Res.Reg, Bits);
+    return ValueRef{D, Res.Uniform, Register(), false, Bits};
+  }
+  return Res;
+}
+
+KGPUISel::ValueRef KGPUISel::emitMinMax(Value *L, Value *R, bool IsMax,
+                                        bool Signed, unsigned Bits) {
+  if (Bits == 64) {
+    ValueRef A = getVal(L);
+    ValueRef B = getVal(R);
+    if (!A.Is64 || !B.Is64)
+      fail("64-bit min/max operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    PredRef Cmp = emitI64Compare(
+        A, B,
+        Signed ? (IsMax ? ICmpInst::ICMP_SGT : ICmpInst::ICMP_SLT)
+               : (IsMax ? ICmpInst::ICMP_UGT : ICmpInst::ICMP_ULT));
+    return emitI64Select(A, B, Cmp);
+  }
+  if (Bits < 32) {
+    ValueRef A = getVal32(L, Signed);
+    ValueRef B = getVal32(R, Signed);
+    ValueRef Res = emitMinMax32(A, B, IsMax, Signed);
+    Register D = truncate32(Res.Reg, Bits);
+    return ValueRef{D, false, Register(), false, Bits};
+  }
+  if (Bits != 32)
+    fail("unsupported integer min/max width " + Twine(Bits) + " in kernel '" +
+         MF->getFunction().getName() + "'");
+  const ConstantInt *CL = dyn_cast<ConstantInt>(L);
+  const ConstantInt *CR = dyn_cast<ConstantInt>(R);
+  if (CL || CR) {
+    const ConstantInt *C = CR ? CR : CL;
+    Value *Other = CR ? L : R;
+    int32_t CS = static_cast<int32_t>(static_cast<uint32_t>(C->getZExtValue()));
+    bool Usable = Signed ? (CS >= -32768 && CS <= 32767)
+                         : (CS >= 0 && CS <= 32767);
+    if (Usable) {
+      ValueRef O = getVal32(Other, Signed);
+      Register OG = asGPRVal(O);
+      Register D = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::IMNMXI);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(OG);
+      MIB.addImm(static_cast<int64_t>(CS & 0xffff));
+      MIB.addImm(static_cast<int64_t>((IsMax ? 1 : 0) | (Signed ? 0 : 2)));
+      addGuard(MIB);
+      return ValueRef{D, false, Register(), false, 32};
+    }
+  }
+  ValueRef A = getVal32(L, Signed);
+  ValueRef B = getVal32(R, Signed);
+  return emitMinMax32(A, B, IsMax, Signed);
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64Add(ValueRef A, ValueRef B, bool Sub) {
+  Register LoD = newGPR();
+  {
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+    MIB.addReg(LoD, RegState::Define);
+    MIB.addReg(A.Reg);
+    MIB.addReg(B.Reg);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(Sub ? 4 : 0);
+    addGuard(MIB);
+  }
+  PredRef CarryP = Sub ? emitSetp(A.Reg, B.Reg, false, 0, true)
+                       : emitSetp(LoD, A.Reg, false, 0, true);
+  Register Carry = predicateToGPR(CarryP);
+  Register HiD = newGPR();
+  {
+    MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+    MIB.addReg(HiD, RegState::Define);
+    MIB.addReg(A.Hi);
+    MIB.addReg(B.Hi);
+    MIB.addReg(Carry);
+    MIB.addImm(Sub ? 12 : 0);
+    addGuard(MIB);
+  }
+  return ValueRef{LoD, false, HiD, true, 64};
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64ShiftConst(ValueRef A, unsigned Amt,
+                                               unsigned Kind) {
+  auto Make = [&](Register Lo, Register Hi) {
+    return ValueRef{Lo, false, Hi, true, 64};
+  };
+  if (Amt == 0)
+    return A;
+  if (Amt >= 64) {
+    if (Kind == 2) {
+      Register S = newGPR();
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(S, RegState::Define);
+      MIB.addReg(A.Hi);
+      MIB.addImm(31);
+      MIB.addImm(2);
+      addGuard(MIB);
+      return Make(S, S);
+    }
+    return Make(Register(KGPU::RZ), Register(KGPU::RZ));
+  }
+  auto ShfI = [&](Register Src, unsigned Sh, unsigned Mode) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(Src);
+    MIB.addImm(Sh);
+    MIB.addImm(Mode);
+    addGuard(MIB);
+    return D;
+  };
+  auto ShfR = [&](Register Ra, Register Rs, Register Rh, uint64_t Sub) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHF_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(Ra);
+    MIB.addReg(Rs);
+    MIB.addReg(Rh);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addGuard(MIB);
+    return D;
+  };
+  if (Kind == 0) {
+    if (Amt < 32) {
+      Register Lo = ShfI(A.Reg, Amt, 0);
+      Register K = materializeConst(Amt);
+      Register Hi = ShfR(A.Reg, K, A.Hi, 8);
+      return Make(Lo, Hi);
+    }
+    if (Amt == 32)
+      return Make(Register(KGPU::RZ), A.Reg);
+    Register Hi = ShfI(A.Reg, Amt - 32, 0);
+    return Make(Register(KGPU::RZ), Hi);
+  }
+  if (Kind == 1) {
+    if (Amt < 32) {
+      Register Hi = ShfI(A.Hi, Amt, 1);
+      Register K = materializeConst(Amt);
+      Register Lo = ShfR(A.Reg, K, A.Hi, 10);
+      return Make(Lo, Hi);
+    }
+    if (Amt == 32)
+      return Make(A.Hi, Register(KGPU::RZ));
+    Register Lo = ShfI(A.Hi, Amt - 32, 1);
+    return Make(Lo, Register(KGPU::RZ));
+  }
+  if (Amt < 32) {
+    Register Hi = ShfI(A.Hi, Amt, 2);
+    Register K = materializeConst(Amt);
+    Register Lo = ShfR(A.Reg, K, A.Hi, 10);
+    return Make(Lo, Hi);
+  }
+  Register Sign = ShfI(A.Hi, 31, 2);
+  if (Amt == 32)
+    return Make(A.Hi, Sign);
+  Register Lo = ShfI(A.Hi, Amt - 32, 2);
+  return Make(Lo, Sign);
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64Shift(ValueRef A, ValueRef Amt,
+                                          bool AmtUniform, uint32_t CAmt,
+                                          bool HaveConst, unsigned Kind) {
+  if (HaveConst)
+    return emitI64ShiftConst(A, CAmt, Kind);
+  Register S = asGPRVal(Amt);
+  Register K = newGPR();
+  {
+    MachineInstrBuilder MIB = startMI(KGPU::LOPI);
+    MIB.addReg(K, RegState::Define);
+    MIB.addReg(S);
+    MIB.addImm(63);
+    MIB.addImm(0);
+    addGuard(MIB);
+  }
+  Register Km32 = newGPR();
+  {
+    MachineInstrBuilder MIB = startMI(KGPU::IADDI);
+    MIB.addReg(Km32, RegState::Define);
+    MIB.addReg(K);
+    MIB.addImm(static_cast<int64_t>((-32) & 0xffff));
+    MIB.addImm(0);
+    addGuard(MIB);
+  }
+  PredRef Ge = emitSetpImm(K, 32, 5 /*GE*/, true);
+  auto Shf = [&](Register Ra, Register Rs, Register Rh, uint64_t Sub) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHF_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(Ra);
+    MIB.addReg(Rs);
+    MIB.addReg(Rh);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addGuard(MIB);
+    return D;
+  };
+  if (Kind == 0) {
+    Register Lo = Shf(A.Reg, K, KGPU::RZ, 0);
+    Register HiLt = Shf(A.Reg, K, A.Hi, 8);
+    Register HiGe = Shf(A.Reg, Km32, KGPU::RZ, 0);
+    Register Hi = emitSel(HiGe, HiLt, false, Ge);
+    return ValueRef{Lo, false, Hi, true, 64};
+  }
+  if (Kind == 1) {
+    Register Hi = Shf(A.Hi, K, KGPU::RZ, 2);
+    Register LoLt = Shf(A.Reg, K, A.Hi, 10);
+    Register LoGe = Shf(A.Hi, Km32, KGPU::RZ, 2);
+    Register Lo = emitSel(LoGe, LoLt, false, Ge);
+    return ValueRef{Lo, false, Hi, true, 64};
+  }
+  Register Hi = Shf(A.Hi, K, KGPU::RZ, 4);
+  Register LoLt = Shf(A.Reg, K, A.Hi, 10);
+  Register LoGe = Shf(A.Hi, Km32, KGPU::RZ, 4);
+  Register Lo = emitSel(LoGe, LoLt, false, Ge);
+  return ValueRef{Lo, false, Hi, true, 64};
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64Mul(ValueRef A, ValueRef B) {
+  auto Mad = [&](Register X, Register Y, Register Z, uint64_t Sub) {
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::IMAD_RR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(X);
+    MIB.addReg(Y);
+    MIB.addReg(Z);
+    MIB.addImm(static_cast<int64_t>(Sub));
+    addGuard(MIB);
+    return D;
+  };
+  Register Lo = Mad(A.Reg, B.Reg, KGPU::RZ, 0);
+  Register T = Mad(A.Reg, B.Hi, KGPU::RZ, 0);
+  Register T2 = Mad(A.Hi, B.Reg, T, 0);
+  Register Hi = Mad(A.Reg, B.Reg, T2, 6);
+  return ValueRef{Lo, false, Hi, true, 64};
+}
+
+KGPUISel::PredRef KGPUISel::emitI64Compare(ValueRef A, ValueRef B,
+                                           CmpInst::Predicate P) {
+  CmpInst::Predicate Q = P;
+  bool Swap = false;
+  bool Inv = false;
+  switch (P) {
+  case ICmpInst::ICMP_EQ:
+  case ICmpInst::ICMP_NE:
+  case ICmpInst::ICMP_ULT:
+  case ICmpInst::ICMP_SLT:
+    break;
+  case ICmpInst::ICMP_UGT:
+    Q = ICmpInst::ICMP_ULT;
+    Swap = true;
+    break;
+  case ICmpInst::ICMP_ULE:
+    Q = ICmpInst::ICMP_ULT;
+    Swap = true;
+    Inv = true;
+    break;
+  case ICmpInst::ICMP_UGE:
+    Q = ICmpInst::ICMP_ULT;
+    Inv = true;
+    break;
+  case ICmpInst::ICMP_SGT:
+    Q = ICmpInst::ICMP_SLT;
+    Swap = true;
+    break;
+  case ICmpInst::ICMP_SLE:
+    Q = ICmpInst::ICMP_SLT;
+    Swap = true;
+    Inv = true;
+    break;
+  case ICmpInst::ICMP_SGE:
+    Q = ICmpInst::ICMP_SLT;
+    Inv = true;
+    break;
+  default:
+    fail("unsupported 64-bit comparison predicate in kernel '" +
+         MF->getFunction().getName() + "'");
+  }
+  if (Swap)
+    std::swap(A, B);
+  if (A.Hi == B.Hi) {
+    PredRef Res;
+    if (Q == ICmpInst::ICMP_EQ || Q == ICmpInst::ICMP_NE) {
+      unsigned C = Q == ICmpInst::ICMP_EQ ? 2 : 3;
+      Res = emitSetp(A.Reg, B.Reg, false, C, false);
+    } else {
+      Res = emitSetp(A.Reg, B.Reg, false, 0, true);
+    }
+    if (Inv)
+      Res.Neg = !Res.Neg;
+    return Res;
+  }
+  if (Q == ICmpInst::ICMP_EQ || Q == ICmpInst::ICMP_NE) {
+    unsigned C = Q == ICmpInst::ICMP_EQ ? 2 : 3;
+    PredRef HiP = emitSetp(A.Hi, B.Hi, false, C, false);
+    PredRef Res = emitSetpComb(A.Reg, B.Reg, false, C, false, HiP,
+                               Q == ICmpInst::ICMP_EQ ? 0 : 1);
+    if (Inv)
+      Res.Neg = !Res.Neg;
+    return Res;
+  }
+  bool Uns = P == ICmpInst::ICMP_ULT || P == ICmpInst::ICMP_UGT ||
+             P == ICmpInst::ICMP_ULE || P == ICmpInst::ICMP_UGE;
+  PredRef HiLT = emitSetp(A.Hi, B.Hi, false, 0, Uns);
+  PredRef HiEQ = emitSetp(A.Hi, B.Hi, false, 2, false);
+  PredRef LoAnd = emitSetpComb(A.Reg, B.Reg, false, 0, true, HiEQ, 0);
+  PredRef Res = combinePreds(HiLT, LoAnd, 1);
+  if (Inv)
+    Res.Neg = !Res.Neg;
+  return Res;
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64Select(ValueRef T, ValueRef F,
+                                           const PredRef &P) {
+  Register Lo = emitSel(T.Reg, F.Reg, false, P);
+  Register Hi = emitSel(T.Hi, F.Hi, false, P);
+  return ValueRef{Lo, false, Hi, true, 64};
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64Logical(ValueRef A, ValueRef B,
+                                            unsigned OpKind) {
+  ValueRef ALo{A.Reg, false, Register(), false, 32};
+  ValueRef BLo{B.Reg, false, Register(), false, 32};
+  ValueRef AHi{A.Hi, false, Register(), false, 32};
+  ValueRef BHi{B.Hi, false, Register(), false, 32};
+  ValueRef Lo = emitBitwise32(ALo, BLo, OpKind);
+  ValueRef Hi = emitBitwise32(AHi, BHi, OpKind);
+  return ValueRef{Lo.Reg, false, Hi.Reg, true, 64};
+}
+
+KGPUISel::ValueRef KGPUISel::emitI64UDivRem(ValueRef A, ValueRef B, bool Rem,
+                                            bool Signed) {
+  auto MakeZ = []() {
+    return ValueRef{Register(KGPU::RZ), false, Register(KGPU::RZ), true, 64};
+  };
+  auto Neg64 = [&](ValueRef V) { return emitI64Add(MakeZ(), V, true); };
+  Register OneLo = materializeConst(1);
+  Register SignAR = KGPU::RZ;
+  Register SignQR = KGPU::RZ;
+  if (Signed) {
+    PredRef PA = emitSetp(A.Hi, KGPU::RZ, false, 0, false);
+    PredRef PB = emitSetp(B.Hi, KGPU::RZ, false, 0, false);
+    SignAR = predicateToGPR(PA);
+    Register SignBR = predicateToGPR(PB);
+    A = emitI64Select(Neg64(A), A, PA);
+    B = emitI64Select(Neg64(B), B, PB);
+    Register Xor = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::LOP3);
+    MIB.addReg(Xor, RegState::Define);
+    MIB.addReg(SignAR);
+    MIB.addReg(SignBR);
+    MIB.addReg(KGPU::RZ);
+    MIB.addImm(0x3C);
+    addGuard(MIB);
+    SignQR = Xor;
+  }
+  Register K1 = materializeConst(1);
+  auto Shl1 = [&](ValueRef V) {
+    Register LoD = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(LoD, RegState::Define);
+      MIB.addReg(V.Reg);
+      MIB.addImm(1);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    Register HiD = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHF_R);
+      MIB.addReg(HiD, RegState::Define);
+      MIB.addReg(V.Reg);
+      MIB.addReg(K1);
+      MIB.addReg(V.Hi);
+      MIB.addImm(8);
+      addGuard(MIB);
+    }
+    return ValueRef{LoD, false, HiD, true, 64};
+  };
+  ValueRef RV = MakeZ();
+  ValueRef QV = MakeZ();
+  ValueRef Cur = A;
+  for (unsigned i = 0; i < 64; ++i) {
+    Register Bit = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+      MIB.addReg(Bit, RegState::Define);
+      MIB.addReg(Cur.Hi);
+      MIB.addImm(31);
+      MIB.addImm(1);
+      addGuard(MIB);
+    }
+    Cur = Shl1(Cur);
+    ValueRef RSh = Shl1(RV);
+    Register NrLo = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(NrLo, RegState::Define);
+      MIB.addReg(RSh.Reg);
+      MIB.addReg(Bit);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    ValueRef Nr{NrLo, false, RSh.Hi, true, 64};
+    ValueRef Diff = emitI64Add(Nr, B, true);
+    PredRef Ge = emitI64Compare(Nr, B, ICmpInst::ICMP_UGE);
+    RV = emitI64Select(Diff, Nr, Ge);
+    Register QB = emitSel(OneLo, Register(KGPU::RZ), false, Ge);
+    ValueRef QSh = Shl1(QV);
+    Register NQLo = newGPR();
+    {
+      MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+      MIB.addReg(NQLo, RegState::Define);
+      MIB.addReg(QSh.Reg);
+      MIB.addReg(QB);
+      MIB.addReg(KGPU::RZ);
+      MIB.addImm(0);
+      addGuard(MIB);
+    }
+    QV = ValueRef{NQLo, false, QSh.Hi, true, 64};
+  }
+  if (Signed) {
+    ValueRef V = Rem ? RV : QV;
+    ValueRef NegV = Neg64(V);
+    Register SignSel = Rem ? SignAR : SignQR;
+    PredRef NP = emitSetp(SignSel, KGPU::RZ, false, 3, false);
+    return emitI64Select(NegV, V, NP);
+  }
+  return Rem ? RV : QV;
+}
+
+namespace {
+
+bool IsFitsMulHiConst(const ConstantInt *CI, bool Signed) {
+  if (Signed) {
+    int64_t S = CI->getSExtValue();
+    return S >= -2147483648LL && S <= 2147483647LL;
+  }
+  uint64_t Z = CI->getZExtValue();
+  return Z <= 0xffffffffULL;
+}
+
+bool IsMulHiCast(const Value *V) {
+  const auto *CA = dyn_cast<CastInst>(V);
+  if (!CA || !CA->getSrcTy()->isIntegerTy(32))
+    return false;
+  return isa<SExtInst>(CA) || isa<ZExtInst>(CA);
+}
+
+bool matchMulHiMul(const Value *V) {
+  const auto *BO = dyn_cast<BinaryOperator>(V);
+  if (!BO || BO->getOpcode() != Instruction::Mul ||
+      !BO->getType()->isIntegerTy(64))
+    return false;
+  const Value *A = BO->getOperand(0);
+  const Value *B = BO->getOperand(1);
+  const auto *CA = dyn_cast<CastInst>(A);
+  const auto *CB = dyn_cast<CastInst>(B);
+  const auto *KA = dyn_cast<ConstantInt>(A);
+  const auto *KB = dyn_cast<ConstantInt>(B);
+  bool AC = IsMulHiCast(A), BC = IsMulHiCast(B);
+  if (!AC && !KA)
+    return false;
+  if (!BC && !KB)
+    return false;
+  if (AC && BC) {
+    bool SA = isa<SExtInst>(CA), SB = isa<SExtInst>(CB);
+    bool ZA = isa<ZExtInst>(CA), ZB = isa<ZExtInst>(CB);
+    return (SA && SB) || (ZA && ZB);
+  }
+  if (AC && KB)
+    return IsFitsMulHiConst(KB, isa<SExtInst>(CA));
+  if (BC && KA)
+    return IsFitsMulHiConst(KA, isa<SExtInst>(CB));
+  return false;
+}
+
+bool isMulHiRoot(const Value *V) {
+  if (!V->hasOneUse())
+    return false;
+  if (matchMulHiMul(V)) {
+    const Value *U = *V->user_begin();
+    const auto *LS = dyn_cast<BinaryOperator>(U);
+    if (!LS || (LS->getOpcode() != Instruction::LShr &&
+                LS->getOpcode() != Instruction::AShr) ||
+        !LS->hasOneUse() || !LS->getType()->isIntegerTy(64))
+      return false;
+    auto *C = dyn_cast<ConstantInt>(LS->getOperand(1));
+    if (!C || C->getZExtValue() != 32)
+      return false;
+    const Value *T = *LS->user_begin();
+    const auto *Tr = dyn_cast<TruncInst>(T);
+    return Tr && Tr->getType()->isIntegerTy(32);
+  }
+  if (const auto *LS = dyn_cast<BinaryOperator>(V)) {
+    if ((LS->getOpcode() != Instruction::LShr &&
+         LS->getOpcode() != Instruction::AShr) ||
+        !LS->getType()->isIntegerTy(64) || !LS->hasOneUse())
+      return false;
+    auto *C = dyn_cast<ConstantInt>(LS->getOperand(1));
+    if (!C || C->getZExtValue() != 32)
+      return false;
+    const Value *T = *LS->user_begin();
+    const auto *Tr = dyn_cast<TruncInst>(T);
+    if (!Tr || !Tr->getType()->isIntegerTy(32))
+      return false;
+    const Value *M = LS->getOperand(0);
+    return matchMulHiMul(M) && M->hasOneUse();
+  }
+  return false;
+}
+
+} // namespace
+
+void KGPUISel::selectCast(CastInst *CI) {
+  Type *SrcTy = CI->getSrcTy();
+  Type *DstTy = CI->getDestTy();
+  unsigned SB = MF->getDataLayout().getTypeSizeInBits(SrcTy).getFixedValue();
+  unsigned DB = MF->getDataLayout().getTypeSizeInBits(DstTy).getFixedValue();
+  auto Supported32 = [](Type *Ty) {
+    return Ty->isIntegerTy(32) || Ty->isFloatTy() || Ty->isPointerTy();
+  };
+  if (SB == 32 && DB == 32 && Supported32(SrcTy) && Supported32(DstTy) &&
+      (isa<BitCastInst>(CI) || isa<PtrToIntInst>(CI) ||
+       isa<IntToPtrInst>(CI) || isa<AddrSpaceCastInst>(CI) ||
+       isa<BitCastOperator>(CI))) {
+    Values[CI] = getVal(CI->getOperand(0));
+    return;
+  }
+  if (isa<BitCastInst>(CI) && SB == DB) {
+    Values[CI] = getVal(CI->getOperand(0));
+    return;
+  }
+
+  if (auto *Tr = dyn_cast<TruncInst>(CI)) {
+    if (DB == 1) {
+      ValueRef S = getVal32(Tr->getOperand(0), false);
+      Register Masked = truncate32(S.Reg, 1);
+      PredRef P = emitSetpImm(Masked, 0, 3 /*NE*/, false);
+      Preds[CI] = P;
+      return;
+    }
+    if (SB == 64 && DB == 32) {
+      if (isMulHiRoot(Tr->getOperand(0))) {
+        auto *LS = cast<BinaryOperator>(Tr->getOperand(0));
+        auto *Mul = cast<BinaryOperator>(LS->getOperand(0));
+        Value *MA = Mul->getOperand(0);
+        Value *MB = Mul->getOperand(1);
+        auto *CA = dyn_cast<CastInst>(MA);
+        auto *CB = dyn_cast<CastInst>(MB);
+        bool Signed = CA ? isa<SExtInst>(CA) : isa<SExtInst>(CB);
+        Value *CAOp = CA ? CA->getOperand(0) : MA;
+        Value *CBOp = CB ? CB->getOperand(0) : MB;
+        auto ConvertConst = [&](Value *V) -> Value * {
+          auto *KI = dyn_cast<ConstantInt>(V);
+          if (!KI || KI->getBitWidth() <= 32)
+            return V;
+          uint32_t Raw = Signed
+                             ? static_cast<uint32_t>(KI->getSExtValue())
+                             : static_cast<uint32_t>(KI->getZExtValue());
+          return ConstantInt::get(KI->getContext(), APInt(32, Raw, false));
+        };
+        CAOp = ConvertConst(CAOp);
+        CBOp = ConvertConst(CBOp);
+        if (isa<ConstantInt>(CAOp) || isa<ConstantInt>(CBOp)) {
+          Values[CI] = emitMul(CAOp, CBOp, 32, true, Signed);
+          return;
+        }
+        ValueRef AV = getVal32(CAOp, false);
+        ValueRef BV = getVal32(CBOp, false);
+        uint64_t Sub = 2ULL | (Signed ? 0ULL : 4ULL);
+        if (AV.Uniform && BV.Uniform) {
+          Register D = newUR();
+          MachineInstrBuilder MIB = startMI(KGPU::UIMAD);
+          MIB.addReg(D, RegState::Define);
+          MIB.addReg(AV.Reg);
+          MIB.addReg(BV.Reg);
+          MIB.addReg(KGPU::URZ);
+          MIB.addImm(static_cast<int64_t>(Sub));
+          addUniformGuard(MIB);
+          Values[CI] = ValueRef{D, true, Register(), false, 32};
+          return;
+        }
+        Register D = newGPR();
+        if (AV.Uniform != BV.Uniform) {
+          Register Vec = AV.Uniform ? asGPRVal(BV) : asGPRVal(AV);
+          Register UR = AV.Uniform ? AV.Reg : BV.Reg;
+          MachineInstrBuilder MIB = startMI(KGPU::IMAD_UR);
+          MIB.addReg(D, RegState::Define);
+          MIB.addReg(Vec);
+          MIB.addReg(UR);
+          MIB.addReg(KGPU::RZ);
+          MIB.addImm(static_cast<int64_t>(Sub | 32));
+          addGuard(MIB);
+        } else {
+          Register AG = asGPRVal(AV);
+          Register BG = asGPRVal(BV);
+          MachineInstrBuilder MIB = startMI(KGPU::IMAD_RR);
+          MIB.addReg(D, RegState::Define);
+          MIB.addReg(AG);
+          MIB.addReg(BG);
+          MIB.addReg(KGPU::RZ);
+          MIB.addImm(static_cast<int64_t>(Sub));
+          addGuard(MIB);
+        }
+        Values[CI] = ValueRef{D, false, Register(), false, 32};
+        return;
+      }
+      ValueRef S = getVal(Tr->getOperand(0));
+      if (!S.Is64)
+        fail("64-bit trunc source mismatch in kernel '" +
+             MF->getFunction().getName() + "'");
+      Values[CI] = ValueRef{S.Reg, false, Register(), false, 32};
+      return;
+    }
+    if (DB < 32) {
+      ValueRef S = getVal(Tr->getOperand(0));
+      Register G = S.Is64 ? S.Reg : asGPRVal(S);
+      Register M = truncate32(G, DB);
+      Values[CI] = ValueRef{M, false, Register(), false, DB};
+      return;
+    }
+    fail("unsupported trunc cast in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   }
-  Register L = asGPR(Cmp->getOperand(0));
-  ValueRef R = getVal(Cmp->getOperand(1));
-  if (R.Uniform) {
-    MachineInstrBuilder MIB = startMI(KGPU::ISETP_UR);
-    MIB.addReg(KGPU::P0, RegState::Define);
-    MIB.addReg(L);
-    MIB.addReg(R.Reg);
-    MIB.addReg(KGPU::PT);
-    MIB.addImm(CmpCode);
-    MIB.addImm(Unsigned ? 1 : 0);
-    MIB.addReg(KGPU::PT);
-    MIB.addImm(0);
-  } else {
-    MachineInstrBuilder MIB = startMI(KGPU::ISETP_R);
-    MIB.addReg(KGPU::P0, RegState::Define);
-    MIB.addReg(L);
-    MIB.addReg(R.Reg);
-    MIB.addReg(KGPU::PT);
-    MIB.addImm(CmpCode);
-    MIB.addImm(Unsigned ? 1 : 0);
-    MIB.addReg(KGPU::PT);
-    MIB.addImm(0);
+
+  bool Signed = isa<SExtInst>(CI);
+  if (isa<SExtInst>(CI) || isa<ZExtInst>(CI)) {
+    if (SB == 1) {
+      PredRef P = getPred(CI->getOperand(0));
+      Register V = predicateToGPR(P);
+      if (Signed) {
+        Register Neg = newGPR();
+        MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+        MIB.addReg(Neg, RegState::Define);
+        MIB.addReg(V);
+        MIB.addReg(KGPU::RZ);
+        MIB.addReg(KGPU::RZ);
+        MIB.addImm(2);
+        addGuard(MIB);
+        V = Neg;
+      }
+      if (DB == 64) {
+        Register Hi = KGPU::RZ;
+        if (Signed) {
+          Hi = newGPR();
+          MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+          MIB.addReg(Hi, RegState::Define);
+          MIB.addReg(V);
+          MIB.addImm(31);
+          MIB.addImm(2);
+          addGuard(MIB);
+        }
+        Values[CI] = ValueRef{V, false, Hi, true, 64};
+      } else {
+        Values[CI] = ValueRef{V, false, Register(), false, DB};
+      }
+      return;
+    }
+    if (SB <= 32 && DB > 32) {
+      if ((isa<ZExtInst>(CI) || isa<SExtInst>(CI)) && CI->hasOneUse()) {
+        const Value *U = *CI->user_begin();
+        if (matchMulHiMul(U) && isMulHiRoot(U))
+          return;
+      }
+      ValueRef S = getVal(CI->getOperand(0));
+      if (S.Is64)
+        fail("unexpected 64-bit extension source in kernel '" +
+             MF->getFunction().getName() + "'");
+      Register G = asGPRVal(S);
+      if (SB < 32)
+        G = extend32(G, SB, Signed);
+      Register Hi = KGPU::RZ;
+      if (Signed) {
+        Hi = newGPR();
+        MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+        MIB.addReg(Hi, RegState::Define);
+        MIB.addReg(G);
+        MIB.addImm(31);
+        MIB.addImm(2);
+        addGuard(MIB);
+      }
+      Values[CI] = ValueRef{G, false, Hi, true, 64};
+      return;
+    }
+    if (SB <= 32 && DB <= 32) {
+      ValueRef S = getVal(CI->getOperand(0));
+      if (S.Is64)
+        fail("unexpected 64-bit extension source in kernel '" +
+             MF->getFunction().getName() + "'");
+      Register G = asGPRVal(S);
+      Register E = extend32(G, SB, Signed);
+      Values[CI] = ValueRef{E, false, Register(), false, DB};
+      return;
+    }
+    fail("unsupported extension cast in C05 (kernel '" +
+         MF->getFunction().getName() + "')");
   }
+
+  if (isa<FreezeInst>(CI)) {
+    Values[CI] = getVal(CI->getOperand(0));
+    return;
+  }
+  fail("unsupported cast in C05 (kernel '" + MF->getFunction().getName() +
+       "')");
+}
+
+void KGPUISel::selectSelect(SelectInst *SI) {
+  Type *Ty = SI->getType();
+  if (Ty->isIntegerTy(1)) {
+    Preds[SI] = getPred(SI);
+    return;
+  }
+  PredRef P = getPred(SI->getCondition());
+  unsigned Bits = 32;
+  if (Ty->isIntegerTy())
+    Bits = Ty->getIntegerBitWidth();
+  if (Bits == 64) {
+    ValueRef T = getVal(SI->getTrueValue());
+    ValueRef F = getVal(SI->getFalseValue());
+    if (!T.Is64 || !F.Is64)
+      fail("64-bit select operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    Values[SI] = emitI64Select(T, F, P);
+    return;
+  }
+  ValueRef TV = getVal(SI->getTrueValue());
+  ValueRef FV = getVal(SI->getFalseValue());
+  Register T = asGPRVal(TV);
+  Register D = newGPR();
+  if (FV.Uniform) {
+    MachineInstrBuilder MIB = startMI(KGPU::SEL_UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(T);
+    MIB.addReg(FV.Reg);
+    MIB.addReg(P.Reg);
+    MIB.addImm(P.Neg ? 1 : 0);
+    MIB.addImm(0);
+    addGuard(MIB);
+  } else {
+    Register F = FV.Reg;
+    MachineInstrBuilder MIB = startMI(KGPU::SEL_R);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(T);
+    MIB.addReg(F);
+    MIB.addReg(P.Reg);
+    MIB.addImm(P.Neg ? 1 : 0);
+    MIB.addImm(0);
+    addGuard(MIB);
+  }
+  if (Bits < 32) {
+    Register M = truncate32(D, Bits);
+    Values[SI] = ValueRef{M, false, Register(), false, Bits};
+  } else {
+    Values[SI] = ValueRef{D, false, Register(), false, 32};
+  }
+}
+
+void KGPUISel::selectBinary(BinaryOperator *BO) {
+  Type *Ty = BO->getType();
+  if (Ty->isIntegerTy(1)) {
+    Preds[BO] = getPred(BO);
+    return;
+  }
+  if (Ty->isIntegerTy()) {
+    unsigned Bits = Ty->getIntegerBitWidth();
+    Value *L = BO->getOperand(0);
+    Value *R = BO->getOperand(1);
+    switch (BO->getOpcode()) {
+    case Instruction::Add:
+      Values[BO] = emitAdd(L, R, Bits);
+      return;
+    case Instruction::Sub:
+      Values[BO] = emitSub(L, R, Bits);
+      return;
+    case Instruction::Mul:
+      Values[BO] = emitMul(L, R, Bits, false, true);
+      return;
+    case Instruction::UDiv:
+      Values[BO] = emitUDivRem(L, R, Bits, false, false);
+      return;
+    case Instruction::SDiv:
+      Values[BO] = emitUDivRem(L, R, Bits, false, true);
+      return;
+    case Instruction::URem:
+      Values[BO] = emitUDivRem(L, R, Bits, true, false);
+      return;
+    case Instruction::SRem:
+      Values[BO] = emitUDivRem(L, R, Bits, true, true);
+      return;
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr:
+      Values[BO] = emitShift(BO);
+      return;
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor:
+      Values[BO] = emitLogical(BO);
+      return;
+    default:
+      fail(Twine("unsupported integer binary operator '") +
+           BO->getOpcodeName() + "' in C05 (kernel '" +
+           MF->getFunction().getName() + "')");
+    }
+  }
+  if (Ty->isFloatTy() && BO->getOpcode() == Instruction::FAdd) {
+    Register A = asGPR(BO->getOperand(0));
+    ValueRef B = getVal(BO->getOperand(1));
+    Register D = newGPR();
+    if (B.Uniform) {
+      MachineInstrBuilder MIB = startMI(KGPU::FADD_UR);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A);
+      MIB.addReg(B.Reg);
+      addGuard(MIB);
+    } else {
+      MachineInstrBuilder MIB = startMI(KGPU::FADD_R);
+      MIB.addReg(D, RegState::Define);
+      MIB.addReg(A);
+      MIB.addReg(B.Reg);
+      addGuard(MIB);
+    }
+    Values[BO] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  fail("unsupported binary operator '" + Twine(BO->getOpcodeName()) +
+       "' of type " + Twine(Ty->getTypeID()) + " in C05 (kernel '" +
+       MF->getFunction().getName() + "')");
 }
 
 void KGPUISel::selectInstruction(Instruction &I) {
   if (isa<DbgInfoIntrinsic>(I))
     return;
+  if (auto *Freeze = dyn_cast<FreezeInst>(&I)) {
+    Values[Freeze] = getVal(Freeze->getOperand(0));
+    return;
+  }
   if (auto *CI = dyn_cast<CallInst>(&I)) {
     selectIntrinsic(CI);
     return;
@@ -727,64 +3186,45 @@ void KGPUISel::selectInstruction(Instruction &I) {
     return;
   }
   if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
-    if (BO->getType()->isIntegerTy(32)) {
-      switch (BO->getOpcode()) {
-      case Instruction::Add:
-        Values[BO] = selectAdd(BO->getOperand(0), BO->getOperand(1));
+    if (!ForceNoDefer && BO->hasOneUse()) {
+      unsigned Bits = BO->getType()->isIntegerTy()
+                          ? BO->getType()->getIntegerBitWidth()
+                          : 0;
+      if (Bits == 64 && (BO->getOpcode() == Instruction::Mul ||
+                         BO->getOpcode() == Instruction::LShr ||
+                         BO->getOpcode() == Instruction::AShr) &&
+          isMulHiRoot(BO))
         return;
-      case Instruction::Mul:
-        Values[BO] = selectMul(BO->getOperand(0), BO->getOperand(1));
-        return;
-      default:
-        fail(Twine("unsupported integer binary operator '") +
-             BO->getOpcodeName() + "' in C05 (kernel '" +
-             MF->getFunction().getName() + "')");
+      if (Bits == 32 && (isGuarded() || !isUniformIR(BO)) &&
+          (BO->getOpcode() == Instruction::Shl ||
+           BO->getOpcode() == Instruction::Mul)) {
+        const Value *U = *BO->user_begin();
+        if (const auto *UBO = dyn_cast<BinaryOperator>(U)) {
+          bool IsAddSub = UBO->getOpcode() == Instruction::Add ||
+                          UBO->getOpcode() == Instruction::Sub;
+          if (IsAddSub && UBO->getType()->isIntegerTy(32)) {
+            int Code = 0;
+            const Value *BaseV = nullptr;
+            if (matchScaleVal(BO, Code, BaseV))
+              return;
+            if (BO->getOpcode() == Instruction::Mul &&
+                UBO->getOpcode() == Instruction::Add)
+              return;
+          }
+        }
       }
     }
-    if (BO->getType()->isFloatTy() && BO->getOpcode() == Instruction::FAdd) {
-      Register A = asGPR(BO->getOperand(0));
-      ValueRef B = getVal(BO->getOperand(1));
-      Register D = newGPR();
-      if (B.Uniform) {
-        MachineInstrBuilder MIB = startMI(KGPU::FADD_UR);
-        MIB.addReg(D, RegState::Define);
-        MIB.addReg(A);
-        MIB.addReg(B.Reg);
-        addGuard(MIB);
-      } else {
-        MachineInstrBuilder MIB = startMI(KGPU::FADD_R);
-        MIB.addReg(D, RegState::Define);
-        MIB.addReg(A);
-        MIB.addReg(B.Reg);
-        addGuard(MIB);
-      }
-      Values[BO] = ValueRef{D, false};
-      return;
-    }
-    fail("unsupported binary operator '" + Twine(BO->getOpcodeName()) +
-         "' of type " + Twine(BO->getType()->getTypeID()) + " in C05 (kernel '" +
-         MF->getFunction().getName() + "')");
+    selectBinary(BO);
+    return;
   }
   if (auto *CI = dyn_cast<CastInst>(&I)) {
-    Type *SrcTy = CI->getSrcTy();
-    Type *DstTy = CI->getDestTy();
-    unsigned SrcBits =
-        MF->getDataLayout().getTypeSizeInBits(SrcTy).getFixedValue();
-    unsigned DstBits =
-        MF->getDataLayout().getTypeSizeInBits(DstTy).getFixedValue();
-    auto SupportedScalar = [](Type *Ty) {
-      return Ty->isIntegerTy(32) || Ty->isFloatTy() || Ty->isPointerTy();
-    };
-    if (SrcBits == 32 && DstBits == 32 && SupportedScalar(SrcTy) &&
-        SupportedScalar(DstTy)) {
-      Values[CI] = getVal(CI->getOperand(0));
-      return;
-    }
-    fail("unsupported cast in C05 (kernel '" + MF->getFunction().getName() +
-         "')");
+    selectCast(CI);
+    return;
   }
-  if (isa<ICmpInst>(I)) {
-    // Consumed by the branch predicate emitter.
+  if (isa<ICmpInst>(I))
+    return;
+  if (auto *SI = dyn_cast<SelectInst>(&I)) {
+    selectSelect(SI);
     return;
   }
   if (isa<AllocaInst>(I))
@@ -823,7 +3263,7 @@ void KGPUISel::selectKernel(Function &F) {
   for (BasicBlock &BB : F) {
     if (BB.empty() || !BB.getTerminator())
       fail("malformed basic block in kernel '" + F.getName() + "'");
-    if (isa<PHINode>(BB.front()))
+    if (isa<PHINode>(*BB.begin()))
       fail("PHI nodes are not supported in C05 (kernel '" + F.getName() + "')");
   }
   BranchInst *BI = dyn_cast<BranchInst>(Entry.getTerminator());
@@ -879,15 +3319,9 @@ void KGPUISel::selectKernel(Function &F) {
       fail("PHI nodes are not supported in C05 (kernel '" + F.getName() + "')");
     selectInstruction(I);
   }
-  Value *Cond = BI->getCondition();
-  ICmpInst *Cmp = dyn_cast<ICmpInst>(Cond);
-  if (!Cmp)
-    fail("conditional branch condition must be an integer comparison in C05 "
-         "(kernel '" +
-         F.getName() + "')");
-  emitComparePredicate(Cmp);
-  GuardReg = KGPU::P0;
-  GuardInv = Invert ? 1 : 0;
+  PredRef CondP = getPred(BI->getCondition());
+  GuardReg = CondP.Reg;
+  GuardInv = (CondP.Neg ? 1 : 0) ^ (Invert ? 1 : 0);
   selectBlock(*Body);
   GuardReg = KGPU::PT;
   GuardInv = 0;
@@ -902,9 +3336,6 @@ bool KGPUISel::runOnMachineFunction(MachineFunction &MFn) {
       MF->getSubtarget().getInstrInfo());
   MRI = &MF->getRegInfo();
 
-  // Codegen runs on the whole module, but C05 emits one kernel entry per file.
-  // Non-selected functions (other kernels and device helper definitions) get a
-  // trivial valid machine function that the AsmPrinter omits.
   const Function *Selected = getFirstKGPUFunction(*F.getParent());
   if (Selected != &F) {
     MBB = MF->CreateMachineBasicBlock();
@@ -923,7 +3354,9 @@ bool KGPUISel::runOnMachineFunction(MachineFunction &MFn) {
   MF->push_back(MBB);
   GuardReg = KGPU::PT;
   GuardInv = 0;
+  ForceNoDefer = false;
   Values.clear();
+  Preds.clear();
   Addrs.clear();
   selectKernel(F);
   return true;

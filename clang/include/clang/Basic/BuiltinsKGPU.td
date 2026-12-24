@@ -30,4 +30,9 @@ let Attributes = [NoThrow, Const] in {
   def __builtin_kgpu_read_nctaid_x : KGPUBuiltin<"unsigned int()">;
   def __builtin_kgpu_read_nctaid_y : KGPUBuiltin<"unsigned int()">;
   def __builtin_kgpu_read_nctaid_z : KGPUBuiltin<"unsigned int()">;
+  def __builtin_kgpu_prmt : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_dp4a_s8 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_dp4a_u8s8 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_fshl : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_fshr : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
 }

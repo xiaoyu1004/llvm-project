@@ -104,13 +104,43 @@ void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
       case KGPU::R2UR:
       case KGPU::MOVI:
       case KGPU::MOVIU:
+      case KGPU::MOVHI:
+      case KGPU::UMOVI:
+      case KGPU::UMOVHI:
       case KGPU::IADD3_R:
       case KGPU::IADD3_UR:
-      case KGPU::UIADD3:
-      case KGPU::UIMAD:
+      case KGPU::IADDI:
+      case KGPU::IMAD_RR:
+      case KGPU::IMAD_UR:
+      case KGPU::IMAD_RU:
+      case KGPU::IMULI:
+      case KGPU::IMNMX_R:
+      case KGPU::IMNMX_UR:
+      case KGPU::IMNMXI:
+      case KGPU::SHF_R:
+      case KGPU::SHF_UR:
       case KGPU::SHFI:
+      case KGPU::LOP3:
+      case KGPU::LOPI:
+      case KGPU::PRMT_R:
+      case KGPU::PRMT_UR:
+      case KGPU::PRMTI:
+      case KGPU::BITOP:
       case KGPU::ISETP_R:
       case KGPU::ISETP_UR:
+      case KGPU::ISETPI:
+      case KGPU::SEL_R:
+      case KGPU::SEL_UR:
+      case KGPU::UIADD3:
+      case KGPU::UIADDI:
+      case KGPU::UIMAD:
+      case KGPU::UIMULI:
+      case KGPU::ULOP3:
+      case KGPU::ULOPI:
+      case KGPU::UISETP:
+      case KGPU::UISETPI:
+      case KGPU::VOTEU:
+      case KGPU::UMSK:
       case KGPU::FADD_R:
       case KGPU::FADD_UR:
       case KGPU::LDG:
