@@ -26,4 +26,10 @@ let TargetPrefix = "kgpu" in {
   def int_kgpu_dp4a_u8s8 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.dp4a.u8s8">;
   def int_kgpu_prmt : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.prmt">;
   def int_kgpu_barrier : Intrinsic<[], [], [IntrConvergent, IntrHasSideEffects], "llvm.kgpu.barrier">;
+  def int_kgpu_syncwarp : Intrinsic<[], [llvm_i32_ty], [IntrConvergent, IntrHasSideEffects], "llvm.kgpu.syncwarp">;
+  def int_kgpu_vote_ballot : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.vote.ballot">;
+  def int_kgpu_vote_any : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.vote.any">;
+  def int_kgpu_vote_all : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.vote.all">;
+  def int_kgpu_vote_eq : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.vote.eq">;
+  def int_kgpu_shfl_i32 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem, IntrConvergent], "llvm.kgpu.shfl.i32">;
 }

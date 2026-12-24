@@ -521,6 +521,142 @@ KGPUISel::PredRef KGPUISel::getPred(const Value *V) {
 }
 
 void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
+  Value *BasePtr = GEP->getPointerOperand();
+  bool IsSharedBase = false;
+  if (auto *GV = dyn_cast<GlobalVariable>(BasePtr))
+    IsSharedBase = GV->getAddressSpace() == 3;
+  else if (isa<ConstantExpr>(BasePtr)) {
+    Register DummyB;
+    int64_t DummyO = 0;
+    IsSharedBase = resolveConstPtr(BasePtr, DummyB, DummyO);
+  }
+  if (GEP->getNumIndices() != 1 || IsSharedBase) {
+    // General GEP path: shared globals and multi-index array addressing.
+    AddrRef Base;
+    if (auto *BG = dyn_cast<GetElementPtrInst>(BasePtr)) {
+      auto It = Addrs.find(BG);
+      if (It == Addrs.end()) {
+        selectGEP(BG);
+        It = Addrs.find(BG);
+      }
+      if (It == Addrs.end())
+        fail("failed to resolve base GEP in kernel '" +
+             MF->getFunction().getName() + "'");
+      Base = It->second;
+    } else {
+      Register CB = KGPU::RZ;
+      int64_t COff = 0;
+      if (resolveConstPtr(BasePtr, CB, COff)) {
+        Register BaseR = COff == 0
+                             ? Register(KGPU::RZ)
+                             : materializeConst(static_cast<uint32_t>(COff));
+        Base = AddrRef{BaseR, false, 0, 0, true};
+      } else {
+        ValueRef B = getVal(BasePtr);
+        Base = AddrRef{B.Reg, B.Uniform, 0, 0, true};
+      }
+    }
+    Register Addr;
+    if (Base.Uniform) {
+      Addr = newGPR();
+      MachineInstrBuilder U = startMI(KGPU::UR2R);
+      U.addReg(Addr, RegState::Define);
+      U.addReg(Base.Base);
+      addGuard(U);
+    } else {
+      Addr = Base.Base;
+    }
+    auto AddRegToAddr = [&](Register Reg) {
+      Register Sum = newGPR();
+      MachineInstrBuilder Bld = startMI(KGPU::IADD3_R);
+      Bld.addReg(Sum, RegState::Define);
+      Bld.addReg(Addr);
+      Bld.addReg(Reg);
+      Bld.addReg(KGPU::RZ);
+      Bld.addImm(0);
+      addGuard(Bld);
+      Addr = Sum;
+    };
+    if (Base.Index)
+      AddRegToAddr(Base.Index);
+
+    const DataLayout &DL = MF->getDataLayout();
+    Type *CurTy = GEP->getSourceElementType();
+    int64_t ConstOff = Base.Offset;
+    for (unsigned I = 0; I < GEP->getNumIndices(); ++I) {
+      Value *Idx = GEP->getOperand(I + 1);
+      uint64_t Stride = 0;
+      if (I == 0) {
+        Stride = DL.getTypeAllocSize(CurTy).getFixedValue();
+        if (isa<StructType>(CurTy)) {
+          auto *CI = dyn_cast<ConstantInt>(Idx);
+          if (!CI || CI->getZExtValue() != 0)
+            fail("unsupported struct GEP index in kernel '" +
+                 MF->getFunction().getName() + "'");
+          continue;
+        }
+      } else if (auto *AT = dyn_cast<ArrayType>(CurTy)) {
+        Type *ElemTy = AT->getElementType();
+        Stride = DL.getTypeAllocSize(ElemTy).getFixedValue();
+        CurTy = ElemTy;
+      } else if (auto *VT = dyn_cast<FixedVectorType>(CurTy)) {
+        Type *ElemTy = VT->getElementType();
+        Stride = DL.getTypeAllocSize(ElemTy).getFixedValue();
+        CurTy = ElemTy;
+      } else if (auto *ST = dyn_cast<StructType>(CurTy)) {
+        auto *CI = dyn_cast<ConstantInt>(Idx);
+        if (!CI)
+          fail("dynamic struct field index in GEP is not supported in kernel '" +
+               MF->getFunction().getName() + "'");
+        unsigned Field = static_cast<unsigned>(CI->getZExtValue());
+        const StructLayout *SL = DL.getStructLayout(ST);
+        ConstOff += static_cast<int64_t>(SL->getElementOffset(Field));
+        CurTy = ST->getElementType(Field);
+        continue;
+      } else {
+        CurTy = GEP->getSourceElementType();
+        Stride = 0;
+      }
+      if (auto *CI = dyn_cast<ConstantInt>(Idx)) {
+        int64_t C = CI->getSExtValue();
+        ConstOff += C * static_cast<int64_t>(Stride);
+        continue;
+      }
+      if (Stride == 0)
+        fail("unsupported GEP index type in kernel '" +
+             MF->getFunction().getName() + "'");
+      ValueRef IV = getVal32(Idx, false);
+      Register IdxReg = asGPRVal(IV);
+      if ((Stride & (Stride - 1)) == 0) {
+        unsigned Shift = 0;
+        uint64_t T = Stride;
+        while (T > 1) {
+          T >>= 1;
+          ++Shift;
+        }
+        if (Shift != 0) {
+          Register Scaled = newGPR();
+          MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+          MIB.addReg(Scaled, RegState::Define);
+          MIB.addReg(IdxReg);
+          MIB.addImm(Shift);
+          MIB.addImm(0);
+          addGuard(MIB);
+          IdxReg = Scaled;
+        }
+      } else {
+        ValueRef SV = emitMul32(ValueRef{IdxReg, false, Register(), false, 32},
+                                ValueRef{materializeConst(
+                                             static_cast<uint32_t>(Stride)),
+                                         false, Register(), false, 32},
+                                false, false);
+        IdxReg = asGPRVal(SV);
+      }
+      AddRegToAddr(IdxReg);
+    }
+    Addrs[GEP] = AddrRef{Addr, false, 0, ConstOff, true};
+    return;
+  }
   if (GEP->getNumIndices() != 1)
     fail("GEP with multiple indices is not supported in C05 (kernel '" +
          MF->getFunction().getName() + "')");
@@ -543,7 +679,6 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
          " in C05 (kernel '" + MF->getFunction().getName() + "')");
   }
 
-  Value *BasePtr = GEP->getPointerOperand();
   Value *IdxV = GEP->getOperand(1);
   AddrRef Base;
   if (auto *BaseGEP = dyn_cast<GetElementPtrInst>(BasePtr)) {
@@ -631,6 +766,16 @@ void KGPUISel::selectGEP(GetElementPtrInst *GEP) {
 }
 
 KGPUISel::AddrRef KGPUISel::resolvePointer(Value *Ptr) {
+  {
+    Register CB = KGPU::RZ;
+    int64_t COff = 0;
+    if (resolveConstPtr(Ptr, CB, COff)) {
+      Register BaseR = COff == 0
+                           ? Register(KGPU::RZ)
+                           : materializeConst(static_cast<uint32_t>(COff));
+      return AddrRef{BaseR, false, 0, 0, true};
+    }
+  }
   if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
     auto It = Addrs.find(GEP);
     if (It == Addrs.end()) {
@@ -678,6 +823,109 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     Register D = newUR();
     selectParamLoad(CI, D);
     Values[CI] = ValueRef{D, true, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.barrier") {
+    if (GuardReg != KGPU::PT || GuardInv != 0)
+      fail("barrier inside a predicated region is not supported in kernel '" +
+           MF->getFunction().getName() + "'");
+    MachineInstrBuilder MIB = startMI(KGPU::BAR_SYNC);
+    MIB.addImm(0); // bar 0, count 0 (all CTA warps)
+    MIB.addReg(KGPU::UPT);
+    MIB.addImm(0);
+    return;
+  }
+  if (Name.starts_with("llvm.kgpu.vote.")) {
+    Value *PredArg = CI->getArgOperand(1);
+    PredRef P;
+    if (auto *C = dyn_cast<ConstantInt>(PredArg))
+      P = PredRef{KGPU::PT, C->isZero(), false};
+    else {
+      ValueRef PV = getVal32(PredArg, false);
+      P = emitSetpImm(asGPRVal(PV), 0, 3 /*NE*/, false);
+    }
+    unsigned Sub = Name.ends_with(".all") ? 1
+                   : Name.ends_with(".eq") ? 2
+                                           : 0;
+    Register Ur = newUR();
+    Register Up = newPred(true);
+    Register VoteGuard = KGPU::UPT;
+    if (CFGMode == CFGState &&
+        (GuardReg != KGPU::PT || GuardInv != 0)) {
+      Register AnyUr = newUR();
+      Register AnyUp = newPred(true);
+      MachineInstrBuilder Any = startMI(KGPU::VOTEU_R);
+      Any.addReg(AnyUr, RegState::Define);
+      Any.addReg(AnyUp, RegState::Define);
+      Any.addReg(GuardReg);
+      Any.addImm(GuardInv ? 1 : 0);
+      Any.addImm(0);
+      Any.addReg(KGPU::UPT);
+      Any.addImm(0);
+      VoteGuard = AnyUp;
+    }
+    MachineInstrBuilder MIB = startMI(KGPU::VOTEU_R);
+    MIB.addReg(Ur, RegState::Define);
+    MIB.addReg(Up, RegState::Define);
+    MIB.addReg(P.Reg);
+    MIB.addImm(P.Neg ? 1 : 0);
+    MIB.addImm(Sub);
+    MIB.addReg(VoteGuard);
+    MIB.addImm(0);
+    Register Ballot = newGPR();
+    MachineInstrBuilder UR = startMI(KGPU::UR2R);
+    UR.addReg(Ballot, RegState::Define);
+    UR.addReg(Ur);
+    addGuard(UR);
+    if (Name.ends_with(".ballot")) {
+      Values[CI] = ValueRef{Ballot, false, Register(), false, 32};
+      return;
+    }
+    ValueRef MaskV = getVal32(CI->getArgOperand(0), false);
+    Register MaskR = asGPRVal(MaskV);
+    PredRef ResP;
+    if (Name.ends_with(".any"))
+      ResP = emitSetpImm(Ballot, 0, 3 /*NE*/, false);
+    else if (Name.ends_with(".all"))
+      ResP = emitSetp(Ballot, MaskR, false, 2 /*EQ*/, false);
+    else {
+      PredRef PZero = emitSetpImm(Ballot, 0, 2 /*EQ*/, false);
+      PredRef PAll = emitSetp(Ballot, MaskR, false, 2 /*EQ*/, false);
+      ResP = combinePreds(PZero, PAll, 1 /*OR*/);
+    }
+    Register Res = predicateToGPR(ResP);
+    Values[CI] = ValueRef{Res, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.shfl.i32") {
+    auto *WidthC = dyn_cast<ConstantInt>(CI->getArgOperand(3));
+    auto *ModeC = dyn_cast<ConstantInt>(CI->getArgOperand(4));
+    if (!WidthC || !ModeC)
+      fail("shfl width/mode must be constant in kernel '" +
+           MF->getFunction().getName() + "'");
+    uint32_t Width = static_cast<uint32_t>(WidthC->getZExtValue());
+    uint32_t Mode = static_cast<uint32_t>(ModeC->getZExtValue());
+    if (Width < 2 || Width > 32 || (Width & (Width - 1)) || Mode > 3)
+      fail("unsupported shfl width/mode in kernel '" +
+           MF->getFunction().getName() + "'");
+    Value *ValIR = CI->getArgOperand(1);
+    Value *SrcIR = CI->getArgOperand(2);
+    if (Width == 32) {
+      ValueRef VV = getVal32(ValIR, false);
+      Register Src = asGPRVal(VV);
+      Register Lane;
+      if (auto *SC = dyn_cast<ConstantInt>(SrcIR))
+        Lane = materializeConst(
+            static_cast<uint32_t>(SC->getZExtValue()) & 31u);
+      else {
+        ValueRef SV = getVal32(SrcIR, false);
+        Lane = asGPRVal(SV);
+      }
+      Register D = emitShflInsn(Mode, Src, Lane);
+      Values[CI] = ValueRef{D, false, Register(), false, 32};
+    } else {
+      Values[CI] = emitShflGeneric(ValIR, SrcIR, Width, Mode);
+    }
     return;
   }
   if (Name == "llvm.kgpu.read.tid.x") {
@@ -963,73 +1211,450 @@ Register KGPUISel::addConstantOffset(Register Base, int64_t Off) {
   return Sum;
 }
 
+bool KGPUISel::resolveConstPtr(Value *V, Register &Base, int64_t &Off) {
+  if (auto *GV = dyn_cast<GlobalVariable>(V)) {
+    if (GV->getAddressSpace() != 3)
+      return false;
+    uint64_t O = 0;
+    auto It = SharedOffsets.find(GV);
+    if (It != SharedOffsets.end())
+      O = It->second;
+    Off += static_cast<int64_t>(O);
+    Base = KGPU::RZ;
+    return true;
+  }
+  auto *CE = dyn_cast<ConstantExpr>(V);
+  if (!CE)
+    return false;
+  unsigned Opc = CE->getOpcode();
+  if (Opc == Instruction::AddrSpaceCast || Opc == Instruction::BitCast)
+    return resolveConstPtr(CE->getOperand(0), Base, Off);
+  if (Opc == Instruction::GetElementPtr) {
+    if (!resolveConstPtr(CE->getOperand(0), Base, Off))
+      return false;
+    auto *GO = cast<GEPOperator>(CE);
+    const DataLayout &DL = MF->getDataLayout();
+    unsigned IndexBits =
+        DL.getIndexSizeInBits(CE->getType()->getPointerAddressSpace());
+    if (IndexBits == 0)
+      IndexBits = 32;
+    APInt Delta(IndexBits, 0);
+    if (!GO->accumulateConstantOffset(DL, Delta))
+      return false;
+    Off += Delta.getSExtValue();
+    return true;
+  }
+  return false;
+}
+
+void KGPUISel::computeSharedLayout(Module &M) {
+  SharedOffsets.clear();
+  StaticSharedBytes = 0;
+  const DataLayout &DL = M.getDataLayout();
+  uint64_t Cur = 0;
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.getAddressSpace() != 3 || GV.isDeclaration())
+      continue;
+    uint64_t Sz = DL.getTypeAllocSize(GV.getValueType()).getFixedValue();
+    uint64_t Al = GV.getAlign() ? GV.getAlign()->value() : 1;
+    if (Al == 0)
+      Al = 1;
+    Cur = ((Cur + Al - 1) / Al) * Al;
+    if (Cur > 131072 || Sz > 131072 - Cur)
+      fail("shared memory allocation exceeds the 128 KiB limit");
+    SharedOffsets[&GV] = Cur;
+    Cur += Sz;
+  }
+  StaticSharedBytes = Cur;
+  uint64_t DynBase = alignUpKGPUShared(Cur);
+  for (GlobalVariable &GV : M.globals()) {
+    if (GV.getAddressSpace() == 3 && GV.isDeclaration())
+      SharedOffsets[&GV] = DynBase;
+  }
+}
+
+void KGPUISel::emitCopyPhysToVirt(Register Dst, Register Src) {
+  MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+  MIB.addReg(Dst, RegState::Define);
+  MIB.addReg(Src);
+  MIB.addReg(KGPU::RZ);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(0);
+  addGuard(MIB);
+}
+
+void KGPUISel::emitCopyVirtToPhys(Register DstPhys, Register Src) {
+  MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
+  MIB.addReg(DstPhys, RegState::Define);
+  MIB.addReg(Src);
+  MIB.addReg(KGPU::RZ);
+  MIB.addReg(KGPU::RZ);
+  MIB.addImm(0);
+  addGuard(MIB);
+}
+
+void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
+                         const SmallVectorImpl<Register> &InWords,
+                         SmallVectorImpl<Register> &OutWords, bool IsStore,
+                         bool SignedNarrow, unsigned Alignment) {
+  AddrRef A = resolvePointer(Ptr);
+  unsigned Chunk = 4;
+  if (Bytes == 1)
+    Chunk = 1;
+  else if (Bytes == 2)
+    Chunk = Alignment >= 2 ? 2 : 1;
+  else if (Alignment >= 16 && Bytes >= 16)
+    Chunk = 16;
+  else if (Alignment >= 8 && Bytes >= 8)
+    Chunk = 8;
+  else if (Alignment >= 4)
+    Chunk = 4;
+  else if (Alignment >= 2)
+    Chunk = 2;
+  else
+    Chunk = 1;
+  while (Chunk > Bytes)
+    Chunk >>= 1;
+
+  Register BaseAddr = A.Base;
+  bool UseUniform32 = A.Uniform && AS == 1 && Bytes == 4 && Chunk == 4;
+  if (!UseUniform32) {
+    if (A.Uniform) {
+      BaseAddr = newGPR();
+      MachineInstrBuilder U = startMI(KGPU::UR2R);
+      U.addReg(BaseAddr, RegState::Define);
+      U.addReg(A.Base);
+      addGuard(U);
+    }
+    if (A.Index) {
+      Register Sum = newGPR();
+      MachineInstrBuilder B = startMI(KGPU::IADD3_R);
+      B.addReg(Sum, RegState::Define);
+      B.addReg(BaseAddr);
+      B.addReg(A.Index);
+      B.addReg(KGPU::RZ);
+      B.addImm(0);
+      addGuard(B);
+      BaseAddr = Sum;
+    }
+  }
+
+  auto ChunkAddr = [&](int64_t Off, Register &OutBase, int64_t &OutImm) {
+    OutBase = BaseAddr;
+    OutImm = Off;
+    if (AS == 3) {
+      if (Off >= 0 && Off <= 65535)
+        return;
+    } else {
+      if (Off >= -32768 && Off <= 32767)
+        return;
+    }
+    OutBase = addConstantOffset(BaseAddr, Off);
+    OutImm = 0;
+  };
+
+  auto EmitRawLoad = [&](Register Dst, int64_t Off, unsigned SizeCode,
+                         unsigned NRegsChunk) -> SmallVector<Register, 4> {
+    Register B;
+    int64_t Imm;
+    ChunkAddr(Off, B, Imm);
+    SmallVector<Register, 4> Words;
+    if (NRegsChunk == 1) {
+      MachineInstrBuilder MIB =
+          startMI(AS == 3 ? KGPU::LDS_SZ : KGPU::LDG_SZ);
+      MIB.addReg(Dst, RegState::Define);
+      MIB.addReg(B);
+      MIB.addImm(Imm);
+      MIB.addImm(SizeCode);
+      addGuard(MIB);
+      Words.push_back(Dst);
+      return Words;
+    }
+    unsigned WOp = AS == 3 ? (NRegsChunk == 2 ? KGPU::LDS_W2 : KGPU::LDS_W4)
+                           : (NRegsChunk == 2 ? KGPU::LDG_W2 : KGPU::LDG_W4);
+    MachineInstrBuilder MIB = startMI(WOp);
+    MIB.addReg(B);
+    MIB.addImm(Imm);
+    MIB.addImm(SizeCode);
+    addGuard(MIB);
+    for (unsigned I = 0; I < NRegsChunk; ++I) {
+      Register V = newGPR();
+      Register Phys = Register(KGPU::R120 + I);
+      emitCopyPhysToVirt(V, Phys);
+      Words.push_back(V);
+    }
+    return Words;
+  };
+
+  auto EmitRawStore = [&](const SmallVectorImpl<Register> &Words, int64_t Off,
+                          unsigned SizeCode, unsigned NRegsChunk) {
+    Register B;
+    int64_t Imm;
+    ChunkAddr(Off, B, Imm);
+    if (NRegsChunk == 1) {
+      MachineInstrBuilder MIB =
+          startMI(AS == 3 ? KGPU::STS_SZ : KGPU::STG_SZ);
+      MIB.addReg(Words[0]);
+      MIB.addReg(B);
+      MIB.addImm(Imm);
+      MIB.addImm(SizeCode);
+      addGuard(MIB);
+      return;
+    }
+    for (unsigned I = 0; I < NRegsChunk; ++I)
+      emitCopyVirtToPhys(Register(KGPU::R120 + I), Words[I]);
+    unsigned WOp = AS == 3 ? (NRegsChunk == 2 ? KGPU::STS_W2 : KGPU::STS_W4)
+                           : (NRegsChunk == 2 ? KGPU::STG_W2 : KGPU::STG_W4);
+    MachineInstrBuilder MIB = startMI(WOp);
+    MIB.addReg(B);
+    MIB.addImm(Imm);
+    MIB.addImm(SizeCode);
+    addGuard(MIB);
+  };
+
+  auto ShiftLeft = [&](Register R, unsigned Sh) -> Register {
+    if (Sh == 0)
+      return R;
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(R);
+    MIB.addImm(static_cast<int64_t>(Sh));
+    MIB.addImm(0);
+    addGuard(MIB);
+    return D;
+  };
+  auto ShiftRight = [&](Register R, unsigned Sh) -> Register {
+    if (Sh == 0)
+      return R;
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(R);
+    MIB.addImm(static_cast<int64_t>(Sh));
+    MIB.addImm(1);
+    addGuard(MIB);
+    return D;
+  };
+  auto OrRegs = [&](Register Areg, Register Breg) -> Register {
+    ValueRef V = emitBitwise32(ValueRef{Areg, false, Register(), false, 32},
+                               ValueRef{Breg, false, Register(), false, 32}, 1);
+    return asGPRVal(V);
+  };
+
+  if (!IsStore) {
+    OutWords.clear();
+    unsigned TotalChunks = Bytes / Chunk;
+    if (Chunk == 4 || Chunk == 8 || Chunk == 16) {
+      for (unsigned C = 0; C < TotalChunks; ++C) {
+        int64_t Off = A.Offset + static_cast<int64_t>(C * Chunk);
+        unsigned Code = Chunk == 4 ? 4 : (Chunk == 8 ? 5 : 6);
+        unsigned NRegs = Chunk / 4;
+        if (Chunk == 4 && AS == 1 && Bytes == 4 && A.Uniform) {
+          Register Idx = A.Index;
+          int64_t IOff = Off;
+          if (IOff % 4 != 0 || IOff < -256 || IOff > 252) {
+            if (!Idx) {
+              Idx = materializeConst(static_cast<uint32_t>(IOff));
+              IOff = 0;
+            } else {
+              Idx = addConstantOffset(Idx, IOff);
+              IOff = 0;
+            }
+          }
+          if (!Idx)
+            Idx = KGPU::RZ;
+          Register Dst = newGPR();
+          MachineInstrBuilder MIB = startMI(KGPU::LDG_UR);
+          MIB.addReg(Dst, RegState::Define);
+          MIB.addReg(A.Base);
+          MIB.addReg(Idx);
+          MIB.addImm(IOff);
+          MIB.addImm(4);
+          addGuard(MIB);
+          OutWords.push_back(Dst);
+          continue;
+        }
+        SmallVector<Register, 4> W;
+        if (Chunk == 4 && AS == 1 && Bytes == 4) {
+          Register Dst = newGPR();
+          Register B;
+          int64_t Imm;
+          ChunkAddr(Off, B, Imm);
+          MachineInstrBuilder MIB = startMI(KGPU::LDG);
+          MIB.addReg(Dst, RegState::Define);
+          MIB.addReg(B);
+          MIB.addImm(Imm);
+          MIB.addImm(4);
+          addGuard(MIB);
+          W.push_back(Dst);
+        } else {
+          Register Dummy = newGPR();
+          W = EmitRawLoad(Dummy, Off, Code, NRegs);
+        }
+        for (Register R : W)
+          OutWords.push_back(R);
+      }
+      return;
+    }
+    // Chunk is 1 or 2 bytes: load every chunk and assemble 32-bit words.
+    SmallVector<Register, 16> Chunks;
+    for (unsigned C = 0; C < TotalChunks; ++C) {
+      int64_t Off = A.Offset + static_cast<int64_t>(C * Chunk);
+      bool UseSigned = SignedNarrow && Bytes == Chunk;
+      unsigned Code = Chunk == 1 ? (UseSigned ? 1u : 0u)
+                                 : (UseSigned ? 3u : 2u);
+      Register Dst = newGPR();
+      SmallVector<Register, 4> W = EmitRawLoad(Dst, Off, Code, 1);
+      Chunks.push_back(W[0]);
+    }
+    unsigned OutCount = (Bytes + 3) / 4;
+    unsigned PerWord = 4 / Chunk;
+    for (unsigned W = 0; W < OutCount; ++W) {
+      Register Acc = 0;
+      for (unsigned J = 0; J < PerWord; ++J) {
+        unsigned CI = W * PerWord + J;
+        if (CI >= Chunks.size())
+          break;
+        Register R = ShiftLeft(Chunks[CI], J * Chunk * 8);
+        if (!Acc)
+          Acc = R;
+        else
+          Acc = OrRegs(Acc, R);
+      }
+      OutWords.push_back(Acc ? Acc : Register(KGPU::RZ));
+    }
+    return;
+  }
+
+  // Store path.
+  auto WordAt = [&](unsigned Index) -> Register {
+    if (Index < InWords.size())
+      return InWords[Index];
+    fail("internal memory store width mismatch in kernel '" +
+         MF->getFunction().getName() + "'");
+  };
+  unsigned TotalChunks = Bytes / Chunk;
+  if (Chunk == 4 || Chunk == 8 || Chunk == 16) {
+    for (unsigned C = 0; C < TotalChunks; ++C) {
+      int64_t Off = A.Offset + static_cast<int64_t>(C * Chunk);
+      unsigned NRegs = Chunk / 4;
+      SmallVector<Register, 4> W;
+      for (unsigned J = 0; J < NRegs; ++J)
+        W.push_back(WordAt(C * NRegs + J));
+      if (Chunk == 4 && AS == 1 && Bytes == 4 && A.Uniform) {
+        Register Idx = A.Index;
+        int64_t IOff = Off;
+        if (IOff % 4 != 0 || IOff < -256 || IOff > 252) {
+          if (!Idx) {
+            Idx = materializeConst(static_cast<uint32_t>(IOff));
+            IOff = 0;
+          } else {
+            Idx = addConstantOffset(Idx, IOff);
+            IOff = 0;
+          }
+        }
+        if (!Idx)
+          Idx = KGPU::RZ;
+        MachineInstrBuilder MIB = startMI(KGPU::STG_UR);
+        MIB.addReg(W[0]);
+        MIB.addReg(A.Base);
+        MIB.addReg(Idx);
+        MIB.addImm(IOff);
+        MIB.addImm(4);
+        addGuard(MIB);
+        continue;
+      }
+      if (Chunk == 4 && AS == 1 && Bytes == 4) {
+        Register B;
+        int64_t Imm;
+        ChunkAddr(Off, B, Imm);
+        MachineInstrBuilder MIB = startMI(KGPU::STG);
+        MIB.addReg(W[0]);
+        MIB.addReg(B);
+        MIB.addImm(Imm);
+        MIB.addImm(4);
+        addGuard(MIB);
+        continue;
+      }
+      unsigned Code = Chunk == 4 ? 4 : (Chunk == 8 ? 5 : 6);
+      EmitRawStore(W, Off, Code, NRegs);
+    }
+    return;
+  }
+  // Store chunk 1 or 2 bytes, extracting the relevant slice of each word.
+  for (unsigned C = 0; C < TotalChunks; ++C) {
+    unsigned ByteOff = C * Chunk;
+    unsigned WordIndex = ByteOff / 4;
+    unsigned Shift = (ByteOff % 4) * 8;
+    Register Val = ShiftRight(WordAt(WordIndex), Shift);
+    int64_t Off = A.Offset + static_cast<int64_t>(ByteOff);
+    unsigned Code = Chunk == 1 ? 0u : 2u;
+    SmallVector<Register, 1> W{Val};
+    EmitRawStore(W, Off, Code, 1);
+  }
+}
+
 void KGPUISel::selectLoad(LoadInst *LI) {
   if (LI->isVolatile() || LI->isAtomic())
     fail("volatile or atomic load is not supported in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   Type *Ty = LI->getType();
-  if (!(Ty->isIntegerTy(32) || Ty->isFloatTy() || Ty->isPointerTy()))
+  if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
+    unsigned N = VT->getNumElements();
+    if ((N != 2 && N != 4) ||
+        (!VT->getElementType()->isIntegerTy(32) &&
+         !VT->getElementType()->isFloatTy()))
+      fail("unsupported vector load type in kernel '" +
+           MF->getFunction().getName() + "'");
+    unsigned AS = LI->getPointerAddressSpace();
+    if (AS != 1 && AS != 3)
+      fail("unsupported vector load address space AS" + Twine(AS) +
+           " in kernel '" + MF->getFunction().getName() + "'");
+    SmallVector<Register, 4> Words;
+    SmallVector<Register, 4> DummyIn;
+    emitMemOp(LI->getPointerOperand(), AS, N * 4, DummyIn, Words, false, false,
+              LI->getAlign().value());
+    VecComponents[LI] = Words;
+    Values[LI] = ValueRef{Words[0], false, Words.size() > 1 ? Words[1] : Register(),
+                          Words.size() == 2, N * 32};
+    return;
+  }
+  if (!(Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) ||
+        Ty->isIntegerTy(64) || Ty->isFloatTy() || Ty->isPointerTy()))
     fail("unsupported load width/type in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   unsigned AS = LI->getPointerAddressSpace();
-  if (AS != 1)
+  if (AS != 1 && AS != 3)
     fail("unsupported load address space AS" + Twine(AS) +
-         " in C05; only global AS1 is supported (kernel '" +
+         " in C05 only AS1/AS3 are supported (kernel '" +
          MF->getFunction().getName() + "')");
-
-  AddrRef A = resolvePointer(LI->getPointerOperand());
-  Register Dst = newGPR();
-  if (A.Uniform) {
-    Register Idx = A.Index;
-    int64_t Off = A.Offset;
-    if (Off % 4 != 0 || Off < -256 || Off > 252) {
-      if (!Idx) {
-        Idx = materializeConst(static_cast<uint32_t>(Off));
-        Off = 0;
-      } else {
-        Idx = addConstantOffset(Idx, Off);
-        Off = 0;
+  unsigned Bits = Ty->isIntegerTy()
+                      ? Ty->getIntegerBitWidth()
+                      : (Ty->isFloatTy() || Ty->isPointerTy()
+                             ? 32
+                             : static_cast<unsigned>(LI->getType()->getPrimitiveSizeInBits().getFixedValue()));
+  bool SignedNarrow = false;
+  if (Bits == 8 || Bits == 16) {
+    bool AllSExt = !LI->use_empty();
+    for (const User *U : LI->users()) {
+      if (!isa<SExtInst>(U)) {
+        AllSExt = false;
+        break;
       }
     }
-    if (!Idx)
-      Idx = KGPU::RZ;
-    if (Off % 4 != 0 || Off < -256 || Off > 252)
-      fail("LDG.UR offset is out of range in C05 (kernel '" +
-           MF->getFunction().getName() + "')");
-    MachineInstrBuilder MIB = startMI(KGPU::LDG_UR);
-    MIB.addReg(Dst, RegState::Define);
-    MIB.addReg(A.Base);
-    MIB.addReg(Idx);
-    MIB.addImm(Off);
-    MIB.addImm(4);
-    addGuard(MIB);
-  } else {
-    Register Addr = A.Base;
-    if (A.Index)
-      Addr = [&]() {
-        Register Sum = newGPR();
-        MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
-        MIB.addReg(Sum, RegState::Define);
-        MIB.addReg(Addr);
-        MIB.addReg(A.Index);
-        MIB.addReg(KGPU::RZ);
-        MIB.addImm(0);
-        addGuard(MIB);
-        return Sum;
-      }();
-    int64_t Off = A.Offset;
-    if (Off < -32768 || Off > 32767) {
-      Addr = addConstantOffset(Addr, Off);
-      Off = 0;
-    }
-    MachineInstrBuilder MIB = startMI(KGPU::LDG);
-    MIB.addReg(Dst, RegState::Define);
-    MIB.addReg(Addr);
-    MIB.addImm(Off);
-    MIB.addImm(4);
-    addGuard(MIB);
+    SignedNarrow = AllSExt;
   }
-  Values[LI] = ValueRef{Dst, false, Register(), false, 32};
+  unsigned Bytes = (Bits + 7) / 8;
+  SmallVector<Register, 4> Words;
+  SmallVector<Register, 4> DummyIn;
+  emitMemOp(LI->getPointerOperand(), AS, Bytes, DummyIn, Words, false,
+            SignedNarrow, LI->getAlign().value());
+  if (Bits == 64) {
+    Values[LI] = ValueRef{Words[0], false, Words[1], true, 64};
+  } else {
+    Values[LI] = ValueRef{Words[0], false, Register(), false, Bits};
+  }
 }
 
 void KGPUISel::selectStore(StoreInst *SI) {
@@ -1038,67 +1663,119 @@ void KGPUISel::selectStore(StoreInst *SI) {
          MF->getFunction().getName() + "')");
   Value *Val = SI->getValueOperand();
   Type *Ty = Val->getType();
-  if (!(Ty->isIntegerTy(32) || Ty->isFloatTy() || Ty->isPointerTy()))
+  unsigned AS = SI->getPointerAddressSpace();
+  if (AS != 1 && AS != 3)
+    fail("unsupported store address space AS" + Twine(AS) +
+         " in C05 only AS1/AS3 are supported (kernel '" +
+         MF->getFunction().getName() + "')");
+  if (auto *VT = dyn_cast<FixedVectorType>(Ty)) {
+    unsigned N = VT->getNumElements();
+    if ((N != 2 && N != 4) ||
+        (!VT->getElementType()->isIntegerTy(32) &&
+         !VT->getElementType()->isFloatTy()))
+      fail("unsupported vector store type in kernel '" +
+           MF->getFunction().getName() + "'");
+    SmallVector<Register, 4> Words;
+    if (!getVectorComponents(Val, Words) || Words.size() != N)
+      fail("unsupported vector store value in kernel '" +
+           MF->getFunction().getName() + "'");
+    SmallVector<Register, 4> DummyOut;
+    emitMemOp(SI->getPointerOperand(), AS, N * 4, Words, DummyOut, true, false,
+              SI->getAlign().value());
+    return;
+  }
+  if (!(Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) ||
+        Ty->isIntegerTy(64) || Ty->isFloatTy() || Ty->isPointerTy()))
     fail("unsupported store width/type in C05 (kernel '" +
          MF->getFunction().getName() + "')");
-  unsigned AS = SI->getPointerAddressSpace();
-  if (AS != 1)
-    fail("unsupported store address space AS" + Twine(AS) +
-         " in C05; only global AS1 is supported (kernel '" +
-         MF->getFunction().getName() + "')");
-
-  Register Data = asGPR(Val);
-  AddrRef A = resolvePointer(SI->getPointerOperand());
-  if (A.Uniform) {
-    Register Idx = A.Index;
-    int64_t Off = A.Offset;
-    if (Off % 4 != 0 || Off < -256 || Off > 252) {
-      if (!Idx) {
-        Idx = materializeConst(static_cast<uint32_t>(Off));
-        Off = 0;
-      } else {
-        Idx = addConstantOffset(Idx, Off);
-        Off = 0;
-      }
-    }
-    if (!Idx)
-      Idx = KGPU::RZ;
-    if (Off % 4 != 0 || Off < -256 || Off > 252)
-      fail("STG.UR offset is out of range in C05 (kernel '" +
-           MF->getFunction().getName() + "')");
-    MachineInstrBuilder MIB = startMI(KGPU::STG_UR);
-    MIB.addReg(Data);
-    MIB.addReg(A.Base);
-    MIB.addReg(Idx);
-    MIB.addImm(Off);
-    MIB.addImm(4);
-    addGuard(MIB);
+  unsigned Bits = Ty->isIntegerTy()
+                      ? Ty->getIntegerBitWidth()
+                      : (Ty->isFloatTy() || Ty->isPointerTy()
+                             ? 32
+                             : static_cast<unsigned>(Ty->getPrimitiveSizeInBits().getFixedValue()));
+  unsigned Bytes = (Bits + 7) / 8;
+  SmallVector<Register, 4> Words;
+  if (Bits == 64) {
+    ValueRef V = getVal(Val);
+    if (!V.Is64)
+      fail("64-bit store operand mismatch in kernel '" +
+           MF->getFunction().getName() + "'");
+    Words.push_back(V.Reg);
+    Words.push_back(V.Hi);
   } else {
-    Register Addr = A.Base;
-    if (A.Index)
-      Addr = [&]() {
-        Register Sum = newGPR();
-        MachineInstrBuilder MIB = startMI(KGPU::IADD3_R);
-        MIB.addReg(Sum, RegState::Define);
-        MIB.addReg(Addr);
-        MIB.addReg(A.Index);
-        MIB.addReg(KGPU::RZ);
-        MIB.addImm(0);
-        addGuard(MIB);
-        return Sum;
-      }();
-    int64_t Off = A.Offset;
-    if (Off < -32768 || Off > 32767) {
-      Addr = addConstantOffset(Addr, Off);
-      Off = 0;
-    }
-    MachineInstrBuilder MIB = startMI(KGPU::STG);
-    MIB.addReg(Data);
-    MIB.addReg(Addr);
-    MIB.addImm(Off);
-    MIB.addImm(4);
-    addGuard(MIB);
+    Words.push_back(asGPR(Val));
   }
+  SmallVector<Register, 4> DummyOut;
+  emitMemOp(SI->getPointerOperand(), AS, Bytes, Words, DummyOut, true, false,
+            SI->getAlign().value());
+}
+
+bool KGPUISel::getVectorComponents(Value *V, SmallVectorImpl<Register> &Out) {
+  auto It = VecComponents.find(V);
+  if (It != VecComponents.end()) {
+    Out.append(It->second.begin(), It->second.end());
+    return true;
+  }
+  auto *VT = dyn_cast<FixedVectorType>(V->getType());
+  if (!VT)
+    return false;
+  unsigned N = VT->getNumElements();
+  if (isa<UndefValue>(V) || isa<ConstantAggregateZero>(V)) {
+    for (unsigned I = 0; I < N; ++I)
+      Out.push_back(KGPU::RZ);
+    return true;
+  }
+  if (auto *IE = dyn_cast<InsertElementInst>(V)) {
+    SmallVector<Register, 4> Base;
+    if (!getVectorComponents(IE->getOperand(0), Base))
+      return false;
+    auto *CI = dyn_cast<ConstantInt>(IE->getOperand(2));
+    if (!CI)
+      return false;
+    unsigned Idx = static_cast<unsigned>(CI->getZExtValue());
+    if (Idx >= Base.size())
+      return false;
+    Base[Idx] = asGPR(IE->getOperand(1));
+    Out.append(Base.begin(), Base.end());
+    VecComponents[V] = Base;
+    return true;
+  }
+  if (auto *BC = dyn_cast<BitCastInst>(V)) {
+    if (BC->getSrcTy()->isVectorTy())
+      return getVectorComponents(BC->getOperand(0), Out);
+  }
+  return false;
+}
+
+void KGPUISel::selectExtractElement(ExtractElementInst *EE) {
+  auto *CI = dyn_cast<ConstantInt>(EE->getIndexOperand());
+  if (!CI)
+    fail("dynamic extractelement index is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  unsigned Idx = static_cast<unsigned>(CI->getZExtValue());
+  SmallVector<Register, 4> Comps;
+  if (!getVectorComponents(EE->getVectorOperand(), Comps) || Idx >= Comps.size())
+    fail("unsupported vector extractelement in kernel '" +
+         MF->getFunction().getName() + "'");
+  Values[EE] = ValueRef{Comps[Idx], false, Register(), false, 32};
+}
+
+void KGPUISel::selectInsertElement(InsertElementInst *IE) {
+  auto *CI = dyn_cast<ConstantInt>(IE->getOperand(2));
+  if (!CI)
+    fail("dynamic insertelement index is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  SmallVector<Register, 4> Comps;
+  if (!getVectorComponents(IE->getOperand(0), Comps))
+    fail("unsupported vector insertelement base in kernel '" +
+         MF->getFunction().getName() + "'");
+  unsigned Idx = static_cast<unsigned>(CI->getZExtValue());
+  if (Idx >= Comps.size())
+    fail("insertelement index out of range in kernel '" +
+         MF->getFunction().getName() + "'");
+  Comps[Idx] = asGPR(IE->getOperand(1));
+  VecComponents[IE] = Comps;
+  Values[IE] = ValueRef{Comps[0], false, Register(), false, 32};
 }
 
 unsigned KGPUISel::cmpCode(CmpInst::Predicate P, bool &Unsigned) const {
@@ -3216,6 +3893,14 @@ void KGPUISel::selectInstruction(Instruction &I) {
     selectStore(SI);
     return;
   }
+  if (auto *EE = dyn_cast<ExtractElementInst>(&I)) {
+    selectExtractElement(EE);
+    return;
+  }
+  if (auto *IE = dyn_cast<InsertElementInst>(&I)) {
+    selectInsertElement(IE);
+    return;
+  }
   if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
     if (!ForceNoDefer && BO->hasOneUse()) {
       unsigned Bits = BO->getType()->isIntegerTy()
@@ -3318,12 +4003,9 @@ bool KGPUISel::isUniformCFGValue(const Value *V,
           N == "llvm.kgpu.read.nctaid.y" ||
           N == "llvm.kgpu.read.nctaid.z")
         return true;
-      if (Fn->isIntrinsic()) {
-        for (const Use &Arg : CI->args())
-          if (!isUniformCFGValue(Arg.get(), Vis))
-            return false;
-        return true;
-      }
+      // threadIdx and any other dynamic intrinsic are varying. Only
+      // parameters and grid/block geometry are warp-uniform.
+      return false;
     }
     return false;
   }
@@ -3355,6 +4037,13 @@ bool KGPUISel::canUseSimpleCFG(Function &F) {
     for (Instruction &I : BB) {
       if (isa<PHINode>(I))
         return false;
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (const Function *Callee = CB->getCalledFunction()) {
+          StringRef N = Callee->getName();
+          if (N == "llvm.kgpu.barrier")
+            return false;
+        }
+      }
     }
   }
   return true;
@@ -3416,6 +4105,82 @@ void KGPUISel::emitCondBRA(Register Guard, bool Invert,
   MBB->addSuccessor(Target);
   if (Fallthrough && Fallthrough != Target)
     MBB->addSuccessor(Fallthrough);
+}
+
+Register KGPUISel::emitShflInsn(unsigned Mode, Register Src,
+                                  Register Lane) {
+  unsigned Op = Mode == 0 ? KGPU::SHFL_IDX : (Mode == 1 ? KGPU::SHFL_XOR
+                                                   : (Mode == 2 ? KGPU::SHFL_UP
+                                                                : KGPU::SHFL_DN));
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(Op);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(Src);
+  MIB.addReg(Lane);
+  addGuard(MIB);
+  return D;
+}
+
+KGPUISel::ValueRef KGPUISel::emitShflGeneric(Value *ValIR, Value *SrcIR,
+                                             uint32_t Width, uint32_t Mode) {
+  ValueRef VV = getVal32(ValIR, false);
+  ValueRef SV = getVal32(SrcIR, false);
+  Register ValReg = asGPRVal(VV);
+  Register SrcReg = asGPRVal(SV);
+  Type *I32Ty = Type::getInt32Ty(MF->getFunction().getContext());
+
+  Register LaneR = newGPR();
+  MachineInstrBuilder S2 = startMI(KGPU::S2R);
+  S2.addReg(LaneR, RegState::Define);
+  S2.addImm(0x05); // SR_TID_X
+  addGuard(S2);
+  ValueRef LaneV{LaneR, false, Register(), false, 32};
+  ValueRef Mask31{materializeConst(31), false, Register(), false, 32};
+  LaneV = emitBitwise32(LaneV, Mask31, 0 /*AND*/);
+  uint32_t WidthMask = Width - 1;
+  ValueRef WidthMaskV{materializeConst(WidthMask), false, Register(), false,
+                      32};
+  ValueRef GroupMaskV{materializeConst(~WidthMask), false, Register(), false,
+                      32};
+  ValueRef LaneIn = emitBitwise32(LaneV, WidthMaskV, 0);
+  ValueRef GroupBase = emitBitwise32(LaneV, GroupMaskV, 0);
+
+  ValueRef Target;
+  PredRef Valid;
+  switch (Mode) {
+  case 0: {
+    Valid = emitCompare(SrcIR, ConstantInt::get(I32Ty, Width),
+                        ICmpInst::ICMP_ULT);
+    ValueRef SMask = emitBitwise32(SV, WidthMaskV, 0);
+    Target = emitBitwise32(GroupBase, SMask, 1 /*OR*/);
+    break;
+  }
+  case 1: {
+    Valid = emitCompare(SrcIR, ConstantInt::get(I32Ty, Width),
+                        ICmpInst::ICMP_ULT);
+    Target = emitBitwise32(LaneV, SV, 2 /*XOR*/);
+    break;
+  }
+  case 2: {
+    PredRef P1 = emitSetp(asGPRVal(LaneIn), SrcReg, false, 5 /*UGE*/,
+                          true);
+    PredRef P2 = emitSetpImm(SrcReg, Width, 0 /*ULT*/, true);
+    Valid = combinePreds(P1, P2, 0 /*AND*/);
+    Target = emitSub32(LaneV, SV);
+    break;
+  }
+  default: {
+    ValueRef Sum = emitAdd32(LaneIn, SV);
+    PredRef P1 = emitSetpImm(asGPRVal(Sum), Width, 0 /*ULT*/, true);
+    PredRef P2 = emitSetpImm(SrcReg, Width, 0 /*ULT*/, true);
+    Valid = combinePreds(P1, P2, 0);
+    Target = emitAdd32(LaneV, SV);
+    break;
+  }
+  }
+  Register Raw = emitShflInsn(0, ValReg, asGPRVal(Target));
+  Register Res = emitSel(Raw, ValReg, false, Valid);
+  return ValueRef{Res, false, Register(), false, 32};
 }
 
 Register KGPUISel::emitVoteU(const PredRef &P, unsigned Sub) {
@@ -4103,6 +4868,8 @@ bool KGPUISel::runOnMachineFunction(MachineFunction &MFn) {
   Values.clear();
   Preds.clear();
   Addrs.clear();
+  VecComponents.clear();
+  computeSharedLayout(*F.getParent());
   selectKernel(F);
   return true;
 }

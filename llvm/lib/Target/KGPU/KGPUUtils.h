@@ -18,6 +18,32 @@
 
 namespace llvm {
 
+// Returns the total static shared-memory byte span for addrspace(3) globals.
+// External declarations (for example `extern __shared__`) are dynamic and do
+// not consume static bytes. Returns UINT64_MAX when the 128 KiB limit is hit.
+inline uint64_t computeKGPUStaticSharedBytes(const Module &M,
+                                             uint64_t Limit = 131072) {
+  uint64_t Cur = 0;
+  const DataLayout &DL = M.getDataLayout();
+  for (const GlobalVariable &GV : M.globals()) {
+    if (GV.getAddressSpace() != 3 || GV.isDeclaration())
+      continue;
+    uint64_t Sz = DL.getTypeAllocSize(GV.getValueType()).getFixedValue();
+    uint64_t Al = GV.getAlign() ? GV.getAlign()->value() : 1;
+    if (Al == 0)
+      Al = 1;
+    Cur = ((Cur + Al - 1) / Al) * Al;
+    if (Cur > Limit || Sz > Limit - Cur)
+      return UINT64_MAX;
+    Cur += Sz;
+  }
+  return Cur;
+}
+
+inline uint64_t alignUpKGPUShared(uint64_t Value) {
+  return ((Value + 63) / 64) * 64;
+}
+
 inline const Function *getFirstKGPUFunction(const Module &M) {
   if (const NamedMDNode *NM = M.getNamedMetadata("kgpu.kernels")) {
     if (NM->getNumOperands() > 0) {

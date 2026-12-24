@@ -21541,6 +21541,60 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
   case KGPU::BI__builtin_kgpu_read_nctaid_z:
     ID = llvm::Intrinsic::kgpu_read_nctaid_z;
     break;
+  case KGPU::BI__builtin_kgpu_sync_threads: {
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_barrier);
+    return Builder.CreateCall(Fn);
+  }
+  case KGPU::BI__builtin_kgpu_syncwarp: {
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_syncwarp);
+    llvm::Value *Mask =
+        EmitScalarExpr(E->getArg(0));
+    return Builder.CreateCall(Fn, {Mask});
+  }
+  case KGPU::BI__builtin_kgpu_vote_ballot:
+  case KGPU::BI__builtin_kgpu_vote_any:
+  case KGPU::BI__builtin_kgpu_vote_all:
+  case KGPU::BI__builtin_kgpu_vote_eq: {
+    llvm::Intrinsic::ID Vid = llvm::Intrinsic::kgpu_vote_ballot;
+    if (BuiltinID == KGPU::BI__builtin_kgpu_vote_any)
+      Vid = llvm::Intrinsic::kgpu_vote_any;
+    else if (BuiltinID == KGPU::BI__builtin_kgpu_vote_all)
+      Vid = llvm::Intrinsic::kgpu_vote_all;
+    else if (BuiltinID == KGPU::BI__builtin_kgpu_vote_eq)
+      Vid = llvm::Intrinsic::kgpu_vote_eq;
+    llvm::Value *Mask = EmitScalarExpr(E->getArg(0));
+    llvm::Value *Pred = EmitScalarExpr(E->getArg(1));
+    Pred = Builder.CreateIntCast(Pred, Builder.getInt32Ty(), false);
+    llvm::Value *Call = Builder.CreateCall(CGM.getIntrinsic(Vid), {Mask, Pred},
+                                           "kgpu.vote");
+    if (BuiltinID == KGPU::BI__builtin_kgpu_vote_ballot)
+      return Call;
+    return Builder.CreateIntCast(Call, Builder.getInt32Ty(), false);
+  }
+  case KGPU::BI__builtin_kgpu_shfl_i32:
+  case KGPU::BI__builtin_kgpu_shfl_i64: {
+    llvm::Intrinsic::ID Sid = llvm::Intrinsic::kgpu_shfl_i32;
+    llvm::Function *Fn = CGM.getIntrinsic(Sid);
+    llvm::Value *Mask = EmitScalarExpr(E->getArg(0));
+    llvm::Value *Val = EmitScalarExpr(E->getArg(1));
+    llvm::Value *Src = EmitScalarExpr(E->getArg(2));
+    llvm::Value *Width = EmitScalarExpr(E->getArg(3));
+    llvm::Value *Mode = EmitScalarExpr(E->getArg(4));
+    llvm::Value *Val32 = Val;
+    if (BuiltinID == KGPU::BI__builtin_kgpu_shfl_i64)
+      Val32 = Builder.CreateTrunc(Val, Builder.getInt32Ty());
+    llvm::Value *Lo =
+        Builder.CreateCall(Fn, {Mask, Val32, Src, Width, Mode}, "kgpu.shfl");
+    if (BuiltinID == KGPU::BI__builtin_kgpu_shfl_i32)
+      return Lo;
+    llvm::Value *Hi32 = Builder.CreateTrunc(
+        Builder.CreateLShr(Val, Builder.getInt64(32)), Builder.getInt32Ty());
+    llvm::Value *Hi =
+        Builder.CreateCall(Fn, {Mask, Hi32, Src, Width, Mode}, "kgpu.shfl.hi");
+    return Builder.CreateOr(
+        Builder.CreateZExt(Lo, Builder.getInt64Ty()),
+        Builder.CreateShl(Builder.CreateZExt(Hi, Builder.getInt64Ty()), 32));
+  }
   default:
     return nullptr;
   }

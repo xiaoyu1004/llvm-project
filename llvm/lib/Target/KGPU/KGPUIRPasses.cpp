@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "KGPUIRPasses.h"
+#include "KGPUUtils.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -27,6 +28,8 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "llvm/IR/IntrinsicsKGPU.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -889,6 +892,12 @@ struct AddressSpaceInference {
       AS = It->second;
       return true;
     }
+    if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+      if (CE->getOpcode() == Instruction::AddrSpaceCast ||
+          CE->getOpcode() == Instruction::GetElementPtr ||
+          CE->getOpcode() == Instruction::BitCast)
+        return getAS(CE->getOperand(0), AS);
+    }
     if (auto *GV = dyn_cast<GlobalValue>(V)) {
       if (GV->getAddressSpace() != 0) {
         AS = GV->getAddressSpace();
@@ -1016,6 +1025,56 @@ struct AddressSpaceInference {
         if (getAS(GEP->getPointerOperand(), AS))
           if (!setAS(GEP, AS, ProgressAny))
             return false;
+        continue;
+      }
+      if (auto *AC = dyn_cast<AddrSpaceCastInst>(&I)) {
+        unsigned SrcAS = 0;
+        unsigned DestAS = AC->getType()->getPointerAddressSpace();
+        if (getAS(AC->getOperand(0), SrcAS)) {
+          if (DestAS != 0 && DestAS != SrcAS)
+            return kgpuError(M,
+                             "unsupported address-space cast from AS" +
+                                 Twine(SrcAS) + " to AS" + Twine(DestAS));
+          if (!setAS(AC, SrcAS, ProgressAny))
+            return false;
+        }
+        continue;
+      }
+      if (auto *Phi = dyn_cast<PHINode>(&I)) {
+        if (!Phi->getType()->isPointerTy())
+          continue;
+        unsigned Common = 0;
+        for (Value *In : Phi->incoming_values()) {
+          unsigned AS = 0;
+          if (isa<ConstantPointerNull>(In) || isa<UndefValue>(In) ||
+              isa<PoisonValue>(In))
+            continue;
+          if (!getAS(In, AS)) {
+            Common = 0;
+            break;
+          }
+          if (Common && Common != AS) {
+            Common = 0;
+            break;
+          }
+          Common = AS;
+        }
+        if (Common && !setAS(Phi, Common, ProgressAny))
+          return false;
+        continue;
+      }
+      if (auto *SI = dyn_cast<SelectInst>(&I)) {
+        if (!SI->getType()->isPointerTy())
+          continue;
+        unsigned T = 0, F = 0;
+        bool HasT = getAS(SI->getTrueValue(), T);
+        bool HasF = getAS(SI->getFalseValue(), F);
+        if (HasT && HasF && T != F)
+          return kgpuError(M, "select combines conflicting address spaces AS" +
+                                  Twine(T) + " and AS" + Twine(F));
+        unsigned AS = HasT ? T : (HasF ? F : 0);
+        if (AS && !setAS(SI, AS, ProgressAny))
+          return false;
         continue;
       }
       if (auto *BC = dyn_cast<BitCastInst>(&I)) {
@@ -1415,6 +1474,77 @@ struct AddressSpaceInference {
         }
         I.mutateType(NewPtrTy(AS));
         Changed = true;
+      }
+    }
+
+    // Fold generic addrspacecast/getelementptr constant expressions that
+    // feed proven GEP/load/store operands after the concrete address space
+    // was inferred. Constant expression GEPs must be rebuilt with concrete
+    // pointer types so the IR verifier accepts the mutated instruction.
+    std::function<Value *(Value *, unsigned)> FoldConstPtr =
+        [&](Value *V, unsigned AS) -> Value * {
+      auto *CE = dyn_cast<ConstantExpr>(V);
+      if (!CE || AS == 0)
+        return V;
+      unsigned Opc = CE->getOpcode();
+      if (Opc == Instruction::AddrSpaceCast ||
+          Opc == Instruction::BitCast) {
+        Value *Nested = FoldConstPtr(CE->getOperand(0), AS);
+        if (Nested->getType()->isPointerTy() &&
+            Nested->getType()->getPointerAddressSpace() == AS)
+          return Nested;
+        return V;
+      }
+      if (Opc == Instruction::GetElementPtr) {
+        auto *GOP = cast<GEPOperator>(CE);
+        Value *Base = FoldConstPtr(GOP->getPointerOperand(), AS);
+        if (Base != GOP->getPointerOperand() && Base->getType()->isPointerTy() &&
+            Base->getType()->getPointerAddressSpace() == AS) {
+          SmallVector<Constant *, 8> Idx;
+          for (unsigned I = 1; I < CE->getNumOperands(); ++I)
+            Idx.push_back(cast<Constant>(CE->getOperand(I)));
+          return ConstantExpr::getGetElementPtr(GOP->getSourceElementType(),
+                                                cast<Constant>(Base), Idx,
+                                                GOP->isInBounds());
+        }
+      }
+      return V;
+    };
+    for (Function &F : M) {
+      for (Instruction &I : instructions(F)) {
+        Value *PtrOp = nullptr;
+        unsigned TargetAS = 0;
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          PtrOp = GEP->getPointerOperand();
+          getAS(GEP, TargetAS);
+        } else if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          PtrOp = LI->getPointerOperand();
+          getAS(PtrOp, TargetAS);
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          PtrOp = SI->getPointerOperand();
+          getAS(PtrOp, TargetAS);
+          if (auto *AI = dyn_cast<AllocaInst>(SI->getPointerOperand())) {
+            Type *ATy = AI->getAllocatedType();
+            if (ATy->isPointerTy() && ATy->getPointerAddressSpace() != 0) {
+              Value *NV = FoldConstPtr(SI->getValueOperand(),
+                                       ATy->getPointerAddressSpace());
+              if (NV != SI->getValueOperand() && NV->getType()->isPointerTy() &&
+                  NV->getType()->getPointerAddressSpace() ==
+                      ATy->getPointerAddressSpace()) {
+                SI->setOperand(0, NV);
+                Changed = true;
+              }
+            }
+          }
+        }
+        if (!PtrOp || TargetAS == 0)
+          continue;
+        Value *NP = FoldConstPtr(PtrOp, TargetAS);
+        if (NP != PtrOp && NP->getType()->isPointerTy() &&
+            NP->getType()->getPointerAddressSpace() == TargetAS) {
+          I.replaceUsesOfWith(PtrOp, NP);
+          Changed = true;
+        }
       }
     }
 
@@ -2024,6 +2154,10 @@ bool isBarrierLikeCall(const CallBase *CB) {
 }
 
 void validateSIMTModule(Module &M) {
+  if (computeKGPUStaticSharedBytes(M) == UINT64_MAX)
+    report_fatal_error("KGPU: shared memory allocation exceeds the 128 KiB "
+                       "limit in module '" + M.getName() + "'",
+                       false);
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
@@ -2035,6 +2169,41 @@ void validateSIMTModule(Module &M) {
     unsigned UniformBranches = 0;
     unsigned DivergentBranches = 0;
     bool UniformCFG = computeUniformCFG(F, UniformBranches, DivergentBranches);
+    DenseMap<const BasicBlock *, bool> BlockUniform;
+    BlockUniform[&F.getEntryBlock()] = true;
+    bool BChanged = true;
+    while (BChanged) {
+      BChanged = false;
+      for (BasicBlock &BB : F) {
+        if (&BB == &F.getEntryBlock() || BlockUniform.lookup(&BB))
+          continue;
+        bool AllUniform = true;
+        bool HasPred = false;
+        for (BasicBlock *Pred : predecessors(&BB)) {
+          HasPred = true;
+          if (!BlockUniform.lookup(Pred)) {
+            AllUniform = false;
+            break;
+          }
+          auto *BI = dyn_cast<BranchInst>(Pred->getTerminator());
+          if (!BI) {
+            AllUniform = false;
+            break;
+          }
+          if (BI->isConditional()) {
+            SmallPtrSet<const Value *, 16> Vis;
+            if (!isWarpUniformValue(BI->getCondition(), Vis)) {
+              AllUniform = false;
+              break;
+            }
+          }
+        }
+        if (HasPred && AllUniform) {
+          BlockUniform[&BB] = true;
+          BChanged = true;
+        }
+      }
+    }
     for (BasicBlock &BB : F) {
       Instruction *T = BB.getTerminator();
       if (!T)
@@ -2055,16 +2224,71 @@ void validateSIMTModule(Module &M) {
     }
     for (Instruction &I : instructions(F)) {
       if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (isBarrierLikeCall(CB))
-          report_fatal_error(
-              UniformCFG
-                  ? "KGPU: synchronization call '" + CB->getCalledFunction()->getName() +
-                        "' is not supported by the C08 SIMT pipeline"
-                  : "KGPU: unsafe synchronization call '" +
-                        CB->getCalledFunction()->getName() +
-                        "' in divergent control flow of function '" +
-                        F.getName() + "'",
-              false);
+        Function *Callee = CB->getCalledFunction();
+        StringRef N = Callee ? Callee->getName() : StringRef();
+        if (isBarrierLikeCall(CB)) {
+          if (!UniformCFG)
+            report_fatal_error(
+                "KGPU: unsafe synchronization call '" + N +
+                    "' in divergent control flow of function '" + F.getName() +
+                    "'",
+                false);
+          if (N != "llvm.kgpu.barrier")
+            report_fatal_error(
+                "KGPU: synchronization call '" + N +
+                    "' is not supported in uniform control flow of function '" +
+                    F.getName() + "'",
+                false);
+        }
+        if (Callee && (N.starts_with("llvm.kgpu.vote.") ||
+                       N.starts_with("llvm.kgpu.shfl") ||
+                       N == "llvm.kgpu.syncwarp")) {
+          if (N == "llvm.kgpu.syncwarp")
+            report_fatal_error(
+                "KGPU: __syncwarp is not supported in C09 (function '" +
+                    F.getName() + "')",
+                false);
+          if (!UniformCFG && !BlockUniform.lookup(I.getParent()))
+            report_fatal_error(
+                "KGPU: warp intrinsic '" + N +
+                    "' in divergent control flow of function '" + F.getName() +
+                    "' is not supported",
+                false);
+          if (CB->arg_size() < 2)
+            report_fatal_error("KGPU: malformed warp intrinsic in function '" +
+                                   F.getName() + "'",
+                               false);
+          auto *MaskC = dyn_cast<ConstantInt>(CB->getArgOperand(0));
+          if (!MaskC)
+            report_fatal_error(
+                "KGPU: non-constant warp mask in function '" + F.getName() +
+                    "' is not supported",
+                false);
+          uint64_t Mask = MaskC->getZExtValue();
+          bool AllOnes = (Mask == 0xFFFFFFFFULL);
+          bool Contiguous = (Mask != 0) && ((Mask & (Mask + 1)) == 0);
+          if (!Mask || (!AllOnes && !Contiguous))
+            report_fatal_error(
+                "KGPU: unsupported warp mask 0x" + Twine::utohexstr(Mask) +
+                    " in function '" + F.getName() + "'",
+                false);
+          if (N.starts_with("llvm.kgpu.shfl")) {
+            auto *WidthC = dyn_cast<ConstantInt>(CB->getArgOperand(3));
+            auto *ModeC = dyn_cast<ConstantInt>(CB->getArgOperand(4));
+            if (!WidthC || !ModeC)
+              report_fatal_error(
+                  "KGPU: non-constant shfl width or mode in function '" +
+                      F.getName() + "' is not supported",
+                  false);
+            uint64_t Width = WidthC->getZExtValue();
+            uint64_t Mode = ModeC->getZExtValue();
+            if (Width < 2 || Width > 32 || (Width & (Width - 1)) || Mode > 3)
+              report_fatal_error(
+                  "KGPU: unsupported shfl width/mode in function '" +
+                      F.getName() + "'",
+                  false);
+          }
+        }
       }
     }
   }
@@ -2074,6 +2298,38 @@ void validateSIMTModule(Module &M) {
 
 PreservedAnalyses KGPUUniformityAnalysisPass::run(Module &M,
                                                   ModuleAnalysisManager &) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    bool HasWarpOp = false;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      Function *Callee = CB->getCalledFunction();
+      if (!Callee)
+        continue;
+      StringRef N = Callee->getName();
+      if (N == "llvm.kgpu.barrier" || N.starts_with("llvm.kgpu.vote.") ||
+          N.starts_with("llvm.kgpu.shfl")) {
+        HasWarpOp = true;
+        break;
+      }
+    }
+    if (!HasWarpOp)
+      continue;
+    SmallVector<AllocaInst *, 16> Allocas;
+    for (Instruction &I : F.getEntryBlock()) {
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+        if (isAllocaPromotable(AI))
+          Allocas.push_back(AI);
+      }
+    }
+    if (!Allocas.empty()) {
+      DominatorTree DT(F);
+      PromoteMemToReg(Allocas, DT);
+    }
+  }
   if (auto *MD = M.getNamedMetadata("kgpu.uniformity"))
     M.eraseNamedMetadata(MD);
   NamedMDNode *MD = M.getOrInsertNamedMetadata("kgpu.uniformity");
@@ -2093,9 +2349,61 @@ PreservedAnalyses KGPUUniformityAnalysisPass::run(Module &M,
   return PreservedAnalyses::none();
 }
 
+static ConstantInt *resolveTrivialConstOperand(Value *V, unsigned Depth = 0) {
+  if (auto *C = dyn_cast<ConstantInt>(V))
+    return C;
+  if (Depth > 8)
+    return nullptr;
+  auto *LI = dyn_cast<LoadInst>(V);
+  if (!LI)
+    return nullptr;
+  auto *AI = dyn_cast<AllocaInst>(LI->getPointerOperand());
+  if (!AI)
+    return nullptr;
+  ConstantInt *Found = nullptr;
+  for (User *U : AI->users()) {
+    auto *SI = dyn_cast<StoreInst>(U);
+    if (!SI || SI->getPointerOperand() != AI)
+      continue;
+    auto *C = resolveTrivialConstOperand(SI->getValueOperand(), Depth + 1);
+    if (!C)
+      return nullptr;
+    if (Found && Found->getValue() != C->getValue())
+      return nullptr;
+    Found = C;
+  }
+  return Found;
+}
+
 PreservedAnalyses KGPUPrepareSIMTPass::run(Module &M, ModuleAnalysisManager &) {
+  bool Changed = false;
+  for (Function &F : M) {
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        Function *Callee = CB->getCalledFunction();
+        if (!Callee)
+          continue;
+        StringRef N = Callee->getName();
+        if (!N.starts_with("llvm.kgpu.vote.") && !N.starts_with("llvm.kgpu.shfl"))
+          continue;
+        for (unsigned Idx : {0u, 3u, 4u}) {
+          if (Idx >= CB->arg_size())
+            continue;
+          if (auto *C = resolveTrivialConstOperand(CB->getArgOperand(Idx))) {
+            if (CB->getArgOperand(Idx) != C) {
+              CB->setArgOperand(Idx, C);
+              Changed = true;
+            }
+          }
+        }
+      }
+    }
+  }
   validateSIMTModule(M);
-  return PreservedAnalyses::all();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 PreservedAnalyses KGPULowerDivergencePass::run(Module &M,

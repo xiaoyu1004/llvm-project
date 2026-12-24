@@ -167,3 +167,107 @@ def LDG_UR : KGPURFormat<(outs GPR32:$dst), (ins UR32:$base, GPR32:$index, i32im
 def STG : KGPUI16Format<(outs), (ins GPR32:$data, GPR32:$base, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "stg", 0x37>;
 // STG.UR (opcode 0x38), R: global[size][URa + Rb + simm7*4] = SrcD.
 def STG_UR : KGPURFormat<(outs), (ins GPR32:$data, UR32:$base, GPR32:$index, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "stg.ur", 0x38>;
+
+// C09 raw-printed memory and warp instructions. These carry explicit operands
+// for the machine verifier and register allocator; KGPUAsmPrinter emits the
+// exact KASM syntax (including width suffixes and aligned scratch tuples).
+def LDG_SZ : KGPUI16Format<(outs GPR32:$dst),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "ldg.sz", 0x35> {
+  let mayLoad = 1;
+}
+def STG_SZ : KGPUI16Format<(outs),
+                           (ins GPR32:$data, GPR32:$base, i32imm:$offset,
+                                i32imm:$size, PRED:$guard, i32imm:$guardinv),
+                           "stg.sz", 0x37> {
+  let mayStore = 1;
+}
+def LDG_W2 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "ldg.w2", 0x35> {
+  let mayLoad = 1;
+  let Defs = [R120, R121];
+}
+def LDG_W4 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "ldg.w4", 0x35> {
+  let mayLoad = 1;
+  let Defs = [R120, R121, R122, R123];
+}
+def STG_W2 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "stg.w2", 0x37> {
+  let mayStore = 1;
+  let Uses = [R120, R121];
+}
+def STG_W4 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "stg.w4", 0x37> {
+  let mayStore = 1;
+  let Uses = [R120, R121, R122, R123];
+}
+def LDS_SZ : KGPUI16Format<(outs GPR32:$dst),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "lds.sz", 0x3A> {
+  let mayLoad = 1;
+}
+def STS_SZ : KGPUI16Format<(outs),
+                           (ins GPR32:$data, GPR32:$base, i32imm:$offset,
+                                i32imm:$size, PRED:$guard, i32imm:$guardinv),
+                           "sts.sz", 0x3B> {
+  let mayStore = 1;
+}
+def LDS_W2 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "lds.w2", 0x3A> {
+  let mayLoad = 1;
+  let Defs = [R120, R121];
+}
+def LDS_W4 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "lds.w4", 0x3A> {
+  let mayLoad = 1;
+  let Defs = [R120, R121, R122, R123];
+}
+def STS_W2 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "sts.w2", 0x3B> {
+  let mayStore = 1;
+  let Uses = [R120, R121];
+}
+def STS_W4 : KGPUI16Format<(outs),
+                           (ins GPR32:$base, i32imm:$offset, i32imm:$size,
+                                PRED:$guard, i32imm:$guardinv),
+                           "sts.w4", 0x3B> {
+  let mayStore = 1;
+  let Uses = [R120, R121, R122, R123];
+}
+
+// SHFL (opcode 0x22), I16: operand order dst, src, lane/imm, useImm, guard.
+class KGPUShflBase<bits<7> opcode> : KGPUI16Format<
+    (outs GPR32:$dst),
+    (ins GPR32:$src, GPR32:$lane,
+         PRED:$guard, i32imm:$guardinv),
+    "shfl", opcode> {
+  let Sub = 0;
+}
+def SHFL_IDX : KGPUShflBase<0x22>;
+def SHFL_XOR : KGPUShflBase<0x22>;
+def SHFL_UP : KGPUShflBase<0x22>;
+def SHFL_DN : KGPUShflBase<0x22>;
+
+// SYS_CTRL_OP (opcode 0x3F), I16: BAR.SYNC with imm=(count<<7)|bar.
+def BAR_SYNC : KGPUI16Format<(outs),
+                             (ins i32imm:$imm, UPRED:$guard, i32imm:$guardinv),
+                             "bar.sync", 0x3F> {
+  let hasSideEffects = 1;
+}

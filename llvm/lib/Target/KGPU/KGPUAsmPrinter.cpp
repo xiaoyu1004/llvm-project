@@ -42,6 +42,7 @@ class KGPUAsmPrinter : public AsmPrinter {
   void writeLine(const Twine &S) { OutStreamer->emitRawText(S + "\n"); }
   std::string regName(Register R) const;
   void emitRawBranchOrVote(const MachineInstr *MI);
+  void emitRawC09(const MachineInstr *MI);
 
 public:
   explicit KGPUAsmPrinter(TargetMachine &TM,
@@ -155,6 +156,23 @@ void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
       case KGPU::LDG_UR:
       case KGPU::STG:
       case KGPU::STG_UR:
+      case KGPU::LDG_SZ:
+      case KGPU::LDG_W2:
+      case KGPU::LDG_W4:
+      case KGPU::STG_SZ:
+      case KGPU::STG_W2:
+      case KGPU::STG_W4:
+      case KGPU::LDS_SZ:
+      case KGPU::LDS_W2:
+      case KGPU::LDS_W4:
+      case KGPU::STS_SZ:
+      case KGPU::STS_W2:
+      case KGPU::STS_W4:
+      case KGPU::SHFL_IDX:
+      case KGPU::SHFL_XOR:
+      case KGPU::SHFL_UP:
+      case KGPU::SHFL_DN:
+      case KGPU::BAR_SYNC:
         break;
       default:
         report_fatal_error("KGPU: unexpected instruction opcode " +
@@ -285,7 +303,13 @@ void KGPUAsmPrinter::emitFunctionBodyStart() {
   writeLine(".entry " + Symbol);
   writeLine(".warps " + Twine(CurrentWarps));
   writeLine(".regs " + Twine(CurrentRegs));
-  writeLine(".smem 0");
+  uint64_t Shared = computeKGPUStaticSharedBytes(*F.getParent());
+  if (Shared == UINT64_MAX)
+    report_fatal_error("KGPU: shared memory allocation exceeds the 128 KiB "
+                       "limit in kernel '" +
+                           F.getName() + "'",
+                       false);
+  writeLine(".smem " + Twine(alignUpKGPUShared(Shared)));
   EmitCurrentKernel = true;
   EmittedAnyKernel = true;
 }
@@ -356,7 +380,9 @@ void KGPUAsmPrinter::emitRawBranchOrVote(const MachineInstr *MI) {
   if (Guard != KGPU::UPT || GInv)
     S += (GInv ? "@!" : "@") + regName(Guard) + " ";
   S += "VOTEU";
-  if (Sub == 1)
+  if (Sub == 0)
+    S += ".ANY";
+  else if (Sub == 1)
     S += ".ALL";
   else if (Sub == 2)
     S += ".EQ";
@@ -367,12 +393,155 @@ void KGPUAsmPrinter::emitRawBranchOrVote(const MachineInstr *MI) {
   writeLine(S);
 }
 
+static const char *kgpuSizeSuffix(int64_t Size) {
+  switch (Size) {
+  case 0: return "U8";
+  case 1: return "S8";
+  case 2: return "U16";
+  case 3: return "S16";
+  case 4: return "32";
+  case 5: return "64";
+  case 6: return "128";
+  default: return "32";
+  }
+}
+
+void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
+  unsigned Op = MI->getOpcode();
+  auto PrintGuard = [&](Register Guard, int64_t Inv) -> std::string {
+    if (Guard == KGPU::UPT && !Inv)
+      return "";
+    if (Guard == KGPU::PT && !Inv)
+      return "";
+    if (Guard == KGPU::UPT)
+      return "";
+    return std::string(Inv ? "@!" : "@") + regName(Guard) + " ";
+  };
+  auto LoadStore = [&](bool IsLoad, bool IsShared) {
+    std::string S = "	";
+    bool Wide = (Op == KGPU::LDG_W2 || Op == KGPU::LDG_W4 ||
+                 Op == KGPU::STG_W2 || Op == KGPU::STG_W4 ||
+                 Op == KGPU::LDS_W2 || Op == KGPU::LDS_W4 ||
+                 Op == KGPU::STS_W2 || Op == KGPU::STS_W4);
+    if (Wide) {
+      Register Base = MI->getOperand(0).getReg();
+      int64_t Off = MI->getOperand(1).getImm();
+      int64_t Size = MI->getOperand(2).getImm();
+      Register Guard = MI->getOperand(3).getReg();
+      int64_t Inv = MI->getOperand(4).getImm();
+      S += PrintGuard(Guard, Inv);
+      const char *M = IsLoad ? (IsShared ? "LDS" : "LDG")
+                             : (IsShared ? "STS" : "STG");
+      S += M;
+      S += ".";
+      S += kgpuSizeSuffix(Size);
+      S += IsLoad ? " R120, [" : " R120, [";
+      S += regName(Base) + " + " + std::to_string(Off) + "]";
+    } else {
+      if (IsLoad) {
+        Register Dst = MI->getOperand(0).getReg();
+        Register Base = MI->getOperand(1).getReg();
+        int64_t Off = MI->getOperand(2).getImm();
+        int64_t Size = MI->getOperand(3).getImm();
+        Register Guard = MI->getOperand(4).getReg();
+        int64_t Inv = MI->getOperand(5).getImm();
+        S += PrintGuard(Guard, Inv);
+        S += IsShared ? "LDS." : "LDG.";
+        S += kgpuSizeSuffix(Size);
+        S += " " + regName(Dst) + ", [" + regName(Base) + " + " +
+             std::to_string(Off) + "]";
+      } else {
+        Register Data = MI->getOperand(0).getReg();
+        Register Base = MI->getOperand(1).getReg();
+        int64_t Off = MI->getOperand(2).getImm();
+        int64_t Size = MI->getOperand(3).getImm();
+        Register Guard = MI->getOperand(4).getReg();
+        int64_t Inv = MI->getOperand(5).getImm();
+        S += PrintGuard(Guard, Inv);
+        S += IsShared ? "STS." : "STG.";
+        S += kgpuSizeSuffix(Size);
+        S += " " + regName(Data) + ", [" + regName(Base) + " + " +
+             std::to_string(Off) + "]";
+      }
+    }
+    writeLine(S);
+  };
+  if (Op == KGPU::LDG_SZ || Op == KGPU::LDG_W2 || Op == KGPU::LDG_W4) {
+    LoadStore(true, false);
+    return;
+  }
+  if (Op == KGPU::STG_SZ || Op == KGPU::STG_W2 || Op == KGPU::STG_W4) {
+    LoadStore(false, false);
+    return;
+  }
+  if (Op == KGPU::LDS_SZ || Op == KGPU::LDS_W2 || Op == KGPU::LDS_W4) {
+    LoadStore(true, true);
+    return;
+  }
+  if (Op == KGPU::STS_SZ || Op == KGPU::STS_W2 || Op == KGPU::STS_W4) {
+    LoadStore(false, true);
+    return;
+  }
+  if (Op == KGPU::SHFL_IDX || Op == KGPU::SHFL_XOR || Op == KGPU::SHFL_UP ||
+      Op == KGPU::SHFL_DN) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register Src = MI->getOperand(1).getReg();
+    Register Lane = MI->getOperand(2).getReg();
+    Register Guard = MI->getOperand(3).getReg();
+    int64_t Inv = MI->getOperand(4).getImm();
+    const char *Mode = Op == KGPU::SHFL_IDX ? "IDX" :
+                       (Op == KGPU::SHFL_XOR ? "XOR" :
+                        (Op == KGPU::SHFL_UP ? "UP" : "DOWN"));
+    std::string S = "\t";
+    S += PrintGuard(Guard, Inv);
+    S += "SHFL.";
+    S += Mode;
+    S += " " + regName(Dst) + ", " + regName(Src) + ", " + regName(Lane);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::BAR_SYNC) {
+    int64_t Imm = MI->getOperand(0).getImm();
+    Register Guard = MI->getOperand(1).getReg();
+    int64_t Inv = MI->getOperand(2).getImm();
+    std::string S = "	";
+    S += PrintGuard(Guard, Inv);
+    S += "BAR.SYNC " + std::to_string(Imm & 7) + ", " +
+         std::to_string((Imm >> 7) & 0xF);
+    writeLine(S);
+    return;
+  }
+}
+
 void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (!EmitCurrentKernel)
     return;
   if (MI->getOpcode() == KGPU::BRA || MI->getOpcode() == KGPU::VOTEU_R) {
     emitRawBranchOrVote(MI);
     return;
+  }
+  switch (MI->getOpcode()) {
+  case KGPU::LDG_SZ:
+  case KGPU::LDG_W2:
+  case KGPU::LDG_W4:
+  case KGPU::STG_SZ:
+  case KGPU::STG_W2:
+  case KGPU::STG_W4:
+  case KGPU::LDS_SZ:
+  case KGPU::LDS_W2:
+  case KGPU::LDS_W4:
+  case KGPU::STS_SZ:
+  case KGPU::STS_W2:
+  case KGPU::STS_W4:
+  case KGPU::SHFL_IDX:
+  case KGPU::SHFL_XOR:
+  case KGPU::SHFL_UP:
+  case KGPU::SHFL_DN:
+  case KGPU::BAR_SYNC:
+    emitRawC09(MI);
+    return;
+  default:
+    break;
   }
   MCInst MCI;
   KGPUMCInstLower Lowerer(*this);

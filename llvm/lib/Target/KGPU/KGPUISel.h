@@ -71,6 +71,9 @@ private:
   DenseMap<const Value *, ValueRef> Values;
   DenseMap<const Value *, PredRef> Preds;
   DenseMap<const Value *, AddrRef> Addrs;
+  DenseMap<const GlobalVariable *, uint64_t> SharedOffsets;
+  DenseMap<const Value *, SmallVector<Register, 4>> VecComponents;
+  uint64_t StaticSharedBytes = 0;
 
   Register GuardReg = 0;
   int64_t GuardInv = 0;
@@ -110,6 +113,22 @@ private:
   void selectCast(CastInst *CI);
   void selectLoad(LoadInst *LI);
   void selectStore(StoreInst *SI);
+  void computeSharedLayout(Module &M);
+  bool resolveConstPtr(Value *V, Register &Base, int64_t &Off);
+  void selectExtractElement(ExtractElementInst *EE);
+  void selectInsertElement(InsertElementInst *IE);
+  bool getVectorComponents(Value *V, SmallVectorImpl<Register> &Out);
+  void emitCopyPhysToVirt(Register Dst, Register Src);
+  void emitCopyVirtToPhys(Register DstPhys, Register Src);
+  Register emitShflInsn(unsigned Mode, Register Src, Register Lane);
+  ValueRef emitShflGeneric(Value *ValIR, Value *SrcIR, uint32_t Width,
+                           uint32_t Mode);
+  Register emitVoteBallot(const PredRef &P, unsigned Sub);
+  void emitVoteResult(CallInst *CI, unsigned Sub, unsigned Kind);
+  void emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
+                 const SmallVectorImpl<Register> &InWords,
+                 SmallVectorImpl<Register> &OutWords, bool IsStore,
+                 bool SignedNarrow, unsigned Alignment);
   void selectInstruction(Instruction &I);
   void selectBlock(BasicBlock &BB);
   void emitComparePredicate(ICmpInst *Cmp, bool Uniform);

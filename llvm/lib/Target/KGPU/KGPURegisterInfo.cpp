@@ -27,6 +27,12 @@ BitVector KGPURegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(KGPU::URZ);
   Reserved.set(KGPU::PT);
   Reserved.set(KGPU::UPT);
+  // C09 wide memory tuples use a fixed 4-aligned scratch tuple (R120..R123)
+  // only when the kernel contains a .64/.128 operation.
+  Reserved.set(KGPU::R120);
+  Reserved.set(KGPU::R121);
+  Reserved.set(KGPU::R122);
+  Reserved.set(KGPU::R123);
   return Reserved;
 }
 

@@ -36,3 +36,14 @@ let Attributes = [NoThrow, Const] in {
   def __builtin_kgpu_fshl : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
   def __builtin_kgpu_fshr : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, unsigned int)">;
 }
+
+let Attributes = [NoThrow] in {
+  def __builtin_kgpu_sync_threads : KGPUBuiltin<"void()">;
+  def __builtin_kgpu_syncwarp : KGPUBuiltin<"void(unsigned int)">;
+  def __builtin_kgpu_vote_ballot : KGPUBuiltin<"unsigned int(unsigned int, int)">;
+  def __builtin_kgpu_vote_any : KGPUBuiltin<"int(unsigned int, int)">;
+  def __builtin_kgpu_vote_all : KGPUBuiltin<"int(unsigned int, int)">;
+  def __builtin_kgpu_vote_eq : KGPUBuiltin<"int(unsigned int, int)">;
+  def __builtin_kgpu_shfl_i32 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int, int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_shfl_i64 : KGPUBuiltin<"unsigned long long int(unsigned int, unsigned long long int, int, unsigned int, unsigned int)">;
+}
