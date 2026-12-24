@@ -12,6 +12,7 @@
 #include "KGPUTargetTransformInfo.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -37,6 +38,10 @@ public:
     addPass(createKGPUProtectFPLegacyPass());
     addPass(createKGPUInferAddressSpacesLegacyPass());
     addPass(createKGPULowerKernelArgsLegacyPass());
+    addPass(createLowerSwitchPass());
+    addPass(createKGPUUniformityAnalysisLegacyPass());
+    addPass(createKGPUPrepareSIMTLegacyPass());
+    addPass(createKGPULowerDivergenceLegacyPass());
     addPass(createKGPUVerifyIRLegacyPass());
     addPass(createPromoteMemoryToRegisterPass());
   }
@@ -49,6 +54,7 @@ public:
   void addMachineSSAOptimization() override {}
   void addMachineLateOptimization() override {}
   void addPreSched2() override {}
+  void addBlockPlacement() override {}
 };
 
 } // end anonymous namespace
@@ -138,6 +144,18 @@ void KGPUTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         }
         if (Name == "kgpu-verify-ir") {
           MPM.addPass(KGPUVerifyIRPass());
+          return true;
+        }
+        if (Name == "kgpu-uniformity-analysis") {
+          MPM.addPass(KGPUUniformityAnalysisPass());
+          return true;
+        }
+        if (Name == "kgpu-prepare-simt") {
+          MPM.addPass(KGPUPrepareSIMTPass());
+          return true;
+        }
+        if (Name == "kgpu-lower-divergence") {
+          MPM.addPass(KGPULowerDivergencePass());
           return true;
         }
         if (Name == "kgpu-device-pipeline" ||

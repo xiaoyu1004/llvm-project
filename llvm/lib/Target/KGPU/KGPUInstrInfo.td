@@ -127,6 +127,34 @@ def VOTEU : KGPUI16Format<(outs UR32:$dst), (ins i32imm:$packed, i32imm:$sub, UP
 // UMSK (opcode 0x30), I16.
 def UMSK : KGPUI16Format<(outs UR32:$dst), (ins UR32:$src, i32imm:$packed, i32imm:$sub, UPRED:$guard, i32imm:$guardinv), "umsk", 0x30>;
 
+// Branch (machine-only; printed with symbolic KASM labels by KGPUAsmPrinter).
+// Operands: target MBB number, sub (0 BRA, 1 EMP, 2 NEMP), uniform guard, inv.
+def BRA : KGPUI24Format<(outs), (ins i32imm:$target, i32imm:$sub,
+                                  UPRED:$guard, i32imm:$guardinv),
+                        "bra", 0x31> {
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+
+// VOTEU writing a virtual uniform predicate (same ISA opcode as VOTEU).
+// Operands: UR dst, UP dst, vector predicate src, inv, mode, guard, guardinv.
+class KGPUVOTEUFormat<dag outs, dag ins, string asmstr, bits<7> opcode>
+    : KGPUInst<outs, ins, asmstr, []> {
+  bits<7> Dst = 0;
+  bits<7> Src0 = 0;
+  bits<16> Imm16 = 0;
+  bits<4> Sub = 0;
+  let Opcode = opcode;
+  let Inst{33-27} = Dst;
+  let Inst{26-20} = Src0;
+  let Inst{19-4} = Imm16;
+  let Inst{3-0} = Sub;
+}
+def VOTEU_R : KGPUVOTEUFormat<(outs UR32:$dst, UPRED:$up),
+                              (ins PRED:$ps, i32imm:$inv, i32imm:$sub,
+                                   UPRED:$guard, i32imm:$guardinv),
+                              "voteu", 0x2F>;
+
 // FADD (opcode 0x02), R: Rd = Ra + Rb/URb.
 def FADD_R : KGPURFormat<(outs GPR32:$dst), (ins GPR32:$ra, GPR32:$rb, PRED:$guard, i32imm:$guardinv), "fadd", 0x02>;
 def FADD_UR : KGPURFormat<(outs GPR32:$dst), (ins GPR32:$ra, UR32:$rb, PRED:$guard, i32imm:$guardinv), "fadd", 0x02>;

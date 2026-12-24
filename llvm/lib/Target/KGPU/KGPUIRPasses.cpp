@@ -44,6 +44,7 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/Transforms/Utils/LowerSwitch.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 
@@ -1855,6 +1856,264 @@ PreservedAnalyses KGPUVerifyIRPass::run(Module &M, ModuleAnalysisManager &) {
 
 namespace {
 
+// Conservative warp-uniformity lattice used by the mandatory SIMT passes.
+// This mirrors the selector's uniformity proof: parameters, grid/block
+// geometry and blockIdx are warp-uniform; threadIdx / dynamic loads are
+// varying. PHIs are uniform only when every incoming value is uniform.
+bool isWarpUniformValue(const Value *V,
+                        SmallPtrSetImpl<const Value *> &Vis) {
+  if (isa<Constant>(V) || isa<Argument>(V))
+    return true;
+  if (const auto *Phi = dyn_cast<PHINode>(V)) {
+    if (Vis.contains(Phi))
+      return true;
+    Vis.insert(Phi);
+    bool Ok = true;
+    for (const Value *In : Phi->incoming_values()) {
+      if (!isWarpUniformValue(In, Vis)) {
+        Ok = false;
+        break;
+      }
+    }
+    Vis.erase(Phi);
+    return Ok;
+  }
+  if (const auto *CI = dyn_cast<CallInst>(V)) {
+    if (const Function *Fn = CI->getCalledFunction()) {
+      StringRef N = Fn->getName();
+      if (N.starts_with("llvm.kgpu.param.load") ||
+          N == "llvm.kgpu.read.ctaid.x" || N == "llvm.kgpu.read.ctaid.y" ||
+          N == "llvm.kgpu.read.ctaid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.nctaid.x" ||
+          N == "llvm.kgpu.read.nctaid.y" ||
+          N == "llvm.kgpu.read.nctaid.z")
+        return true;
+      // threadIdx and any dynamic/unrecognized intrinsic are varying.
+      return false;
+    }
+    return false;
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(V))
+    return isWarpUniformValue(BO->getOperand(0), Vis) &&
+           isWarpUniformValue(BO->getOperand(1), Vis);
+  if (const auto *Cmp = dyn_cast<ICmpInst>(V))
+    return isWarpUniformValue(Cmp->getOperand(0), Vis) &&
+           isWarpUniformValue(Cmp->getOperand(1), Vis);
+  if (const auto *Cast = dyn_cast<CastInst>(V))
+    return isWarpUniformValue(Cast->getOperand(0), Vis);
+  if (const auto *Sel = dyn_cast<SelectInst>(V))
+    return isWarpUniformValue(Sel->getCondition(), Vis) &&
+           isWarpUniformValue(Sel->getTrueValue(), Vis) &&
+           isWarpUniformValue(Sel->getFalseValue(), Vis);
+  if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+    for (const Use &Op : GEP->operands())
+      if (!isWarpUniformValue(Op.get(), Vis))
+        return false;
+    return true;
+  }
+  if (const auto *LI = dyn_cast<LoadInst>(V)) {
+    (void)LI;
+    return false;
+  }
+  return false;
+}
+
+bool computeUniformCFG(Function &F, unsigned &UniformBranches,
+                       unsigned &DivergentBranches) {
+  UniformBranches = 0;
+  DivergentBranches = 0;
+  for (BasicBlock &BB : F) {
+    Instruction *T = BB.getTerminator();
+    if (!T)
+      continue;
+    if (auto *BI = dyn_cast<BranchInst>(T)) {
+      if (!BI->isConditional())
+        continue;
+      SmallPtrSet<const Value *, 16> Vis;
+      if (isWarpUniformValue(BI->getCondition(), Vis))
+        ++UniformBranches;
+      else
+        ++DivergentBranches;
+    }
+  }
+  return DivergentBranches == 0;
+}
+
+// A reducible CFG has at most one entry node into every nontrivial SCC.
+bool hasIrreducibleMultiEntrySCC(Function &F) {
+  if (F.isDeclaration())
+    return false;
+  BasicBlock *Entry = &F.getEntryBlock();
+  SmallVector<BasicBlock *, 32> Reach;
+  SmallPtrSet<BasicBlock *, 32> Seen;
+  std::function<void(BasicBlock *)> Dfs = [&](BasicBlock *B) {
+    if (!Seen.insert(B).second)
+      return;
+    Reach.push_back(B);
+    for (BasicBlock *S : successors(B))
+      Dfs(S);
+  };
+  Dfs(Entry);
+  DenseMap<BasicBlock *, int> Idx;
+  for (unsigned i = 0; i < Reach.size(); ++i)
+    Idx[Reach[i]] = static_cast<int>(i);
+
+  SmallVector<int> Index(Reach.size(), -1), Low(Reach.size(), 0);
+  SmallVector<bool> OnStack(Reach.size(), false);
+  SmallVector<int> Stack;
+  int Next = 0;
+  bool Irreducible = false;
+  std::function<void(int)> Tarjan = [&](int V) {
+    Index[V] = Low[V] = Next++;
+    Stack.push_back(V);
+    OnStack[V] = true;
+    for (BasicBlock *S : successors(Reach[V])) {
+      auto It = Idx.find(S);
+      if (It == Idx.end())
+        continue;
+      int W = It->second;
+      if (Index[W] < 0) {
+        Tarjan(W);
+        Low[V] = std::min(Low[V], Low[W]);
+      } else if (OnStack[W]) {
+        Low[V] = std::min(Low[V], Index[W]);
+      }
+    }
+    if (Low[V] != Index[V])
+      return;
+    SmallVector<int> Comp;
+    while (true) {
+      int W = Stack.back();
+      Stack.pop_back();
+      OnStack[W] = false;
+      Comp.push_back(W);
+      if (W == V)
+        break;
+    }
+    if (Comp.size() <= 1)
+      return;
+    SmallPtrSet<BasicBlock *, 32> InComp;
+    for (int C : Comp)
+      InComp.insert(Reach[C]);
+    SmallPtrSet<BasicBlock *, 32> Entries;
+    for (int C : Comp) {
+      BasicBlock *B = Reach[C];
+      for (BasicBlock *P : predecessors(B)) {
+        if (!Idx.count(P))
+          continue;
+        if (!InComp.count(P))
+          Entries.insert(B);
+      }
+    }
+    if (Entries.size() > 1)
+      Irreducible = true;
+  };
+  for (unsigned V = 0; V < Reach.size() && !Irreducible; ++V)
+    if (Index[V] < 0)
+      Tarjan(static_cast<int>(V));
+  return Irreducible;
+}
+
+bool isBarrierLikeCall(const CallBase *CB) {
+  const Function *Callee = CB->getCalledFunction();
+  if (!Callee)
+    return false;
+  StringRef N = Callee->getName();
+  return N.contains("syncthreads") || N.contains("barrier") ||
+         N.contains("threadfence") || N.contains("syncwarp");
+}
+
+void validateSIMTModule(Module &M) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    if (hasIrreducibleMultiEntrySCC(F))
+      report_fatal_error("KGPU: irreducible multi-entry CFG in function '" +
+                             F.getName() +
+                             "' is not supported by the SIMT pipeline",
+                         false);
+    unsigned UniformBranches = 0;
+    unsigned DivergentBranches = 0;
+    bool UniformCFG = computeUniformCFG(F, UniformBranches, DivergentBranches);
+    for (BasicBlock &BB : F) {
+      Instruction *T = BB.getTerminator();
+      if (!T)
+        continue;
+      if (isa<InvokeInst>(T) || isa<IndirectBrInst>(T) ||
+          isa<ResumeInst>(T) || isa<CleanupReturnInst>(T) ||
+          isa<CatchSwitchInst>(T) || isa<CatchReturnInst>(T) ||
+          isa<UnreachableInst>(T))
+        report_fatal_error("KGPU: unsupported control-flow terminator in "
+                           "function '" +
+                               F.getName() + "'",
+                           false);
+      if (isa<SwitchInst>(T))
+        report_fatal_error("KGPU: switch must be lowered before "
+                           "KGPUPrepareSIMT in function '" +
+                               F.getName() + "'",
+                           false);
+    }
+    for (Instruction &I : instructions(F)) {
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isBarrierLikeCall(CB))
+          report_fatal_error(
+              UniformCFG
+                  ? "KGPU: synchronization call '" + CB->getCalledFunction()->getName() +
+                        "' is not supported by the C08 SIMT pipeline"
+                  : "KGPU: unsafe synchronization call '" +
+                        CB->getCalledFunction()->getName() +
+                        "' in divergent control flow of function '" +
+                        F.getName() + "'",
+              false);
+      }
+    }
+  }
+}
+
+} // end anonymous namespace
+
+PreservedAnalyses KGPUUniformityAnalysisPass::run(Module &M,
+                                                  ModuleAnalysisManager &) {
+  if (auto *MD = M.getNamedMetadata("kgpu.uniformity"))
+    M.eraseNamedMetadata(MD);
+  NamedMDNode *MD = M.getOrInsertNamedMetadata("kgpu.uniformity");
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    unsigned UB = 0, DB = 0;
+    bool Uniform = computeUniformCFG(F, UB, DB);
+    std::string S = (F.getName() + ":uniform=" + (Uniform ? "1" : "0") +
+                     ":uniform_cond=" + std::to_string(UB) +
+                     ":divergent_cond=" + std::to_string(DB))
+                        .str();
+    MD->addOperand(MDNode::get(M.getContext(),
+                               {MDString::get(M.getContext(), S)}));
+    F.addFnAttr("kgpu.uniformity", Uniform ? "warp-uniform" : "varying");
+  }
+  return PreservedAnalyses::none();
+}
+
+PreservedAnalyses KGPUPrepareSIMTPass::run(Module &M, ModuleAnalysisManager &) {
+  validateSIMTModule(M);
+  return PreservedAnalyses::all();
+}
+
+PreservedAnalyses KGPULowerDivergencePass::run(Module &M,
+                                               ModuleAnalysisManager &) {
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    unsigned UB = 0, DB = 0;
+    bool Uniform = computeUniformCFG(F, UB, DB);
+    F.addFnAttr("kgpu.divergence",
+                Uniform ? "uniform-branch" : "per-lane-state-machine");
+  }
+  return PreservedAnalyses::all();
+}
+
+
+namespace {
+
 template <typename PassT>
 class KGPULegacyModulePass : public ModulePass {
   StringRef Name;
@@ -1898,12 +2157,39 @@ bool KGPULegacyModulePass<KGPUVerifyIRPass>::runOnModule(Module &M) {
   return false;
 }
 
+template <>
+bool KGPULegacyModulePass<KGPUUniformityAnalysisPass>::runOnModule(Module &M) {
+  ModuleAnalysisManager AM;
+  KGPUUniformityAnalysisPass Pass;
+  Pass.run(M, AM);
+  return false;
+}
+
+template <>
+bool KGPULegacyModulePass<KGPUPrepareSIMTPass>::runOnModule(Module &M) {
+  ModuleAnalysisManager AM;
+  KGPUPrepareSIMTPass Pass;
+  Pass.run(M, AM);
+  return false;
+}
+
+template <>
+bool KGPULegacyModulePass<KGPULowerDivergencePass>::runOnModule(Module &M) {
+  ModuleAnalysisManager AM;
+  KGPULowerDivergencePass Pass;
+  Pass.run(M, AM);
+  return false;
+}
+
 char KGPUVerifyInputLegacyID = 0;
 char KGPUPrepareDeviceLibLegacyID = 0;
 char KGPUProtectFPLegacyID = 0;
 char KGPUInferAddressSpacesLegacyID = 0;
 char KGPULowerKernelArgsLegacyID = 0;
 char KGPUVerifyIRLegacyID = 0;
+char KGPUUniformityAnalysisLegacyID = 0;
+char KGPUPrepareSIMTLegacyID = 0;
+char KGPULowerDivergenceLegacyID = 0;
 
 } // end anonymous namespace
 
@@ -1937,6 +2223,21 @@ ModulePass *createKGPUVerifyIRLegacyPass() {
       KGPUVerifyIRLegacyID, "KGPU Verify IR");
 }
 
+ModulePass *createKGPUUniformityAnalysisLegacyPass() {
+  return new KGPULegacyModulePass<KGPUUniformityAnalysisPass>(
+      KGPUUniformityAnalysisLegacyID, "KGPU Uniformity Analysis");
+}
+
+ModulePass *createKGPUPrepareSIMTLegacyPass() {
+  return new KGPULegacyModulePass<KGPUPrepareSIMTPass>(
+      KGPUPrepareSIMTLegacyID, "KGPU Prepare SIMT");
+}
+
+ModulePass *createKGPULowerDivergenceLegacyPass() {
+  return new KGPULegacyModulePass<KGPULowerDivergencePass>(
+      KGPULowerDivergenceLegacyID, "KGPU Lower Divergence");
+}
+
 void addKGPUDevicePipeline(ModulePassManager &MPM, bool EnableOpt) {
   MPM.addPass(KGPUVerifyInputPass());
   MPM.addPass(KGPUPrepareDeviceLibPass());
@@ -1960,13 +2261,20 @@ void addKGPUDevicePipeline(ModulePassManager &MPM, bool EnableOpt) {
     FPM.addPass(createFunctionToLoopPassAdaptor(
         LICMPass(LICMOptions(100, 100, /*AllowSpeculation=*/false)),
         /*UseMemorySSA=*/true));
-    FPM.addPass(createFunctionToLoopPassAdaptor(
-        IndVarSimplifyPass(/*WidenIndVars=*/false),
-        /*UseMemorySSA=*/false));
+    // IndVarSimplify is intentionally omitted until arbitrary-width SCEV
+    // expansion is legalized by the KGPU selector.
     FPM.addPass(SimplifyCFGPass(CFGOpts));
     FPM.addPass(DCEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
   }
+  {
+    FunctionPassManager FPM;
+    FPM.addPass(LowerSwitchPass());
+    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
+  }
+  MPM.addPass(KGPUUniformityAnalysisPass());
+  MPM.addPass(KGPUPrepareSIMTPass());
+  MPM.addPass(KGPULowerDivergencePass());
   MPM.addPass(KGPUVerifyIRPass());
 }
 

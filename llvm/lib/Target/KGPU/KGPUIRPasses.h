@@ -45,12 +45,31 @@ struct KGPUVerifyIRPass : PassInfoMixin<KGPUVerifyIRPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
+struct KGPUUniformityAnalysisPass
+    : PassInfoMixin<KGPUUniformityAnalysisPass> {
+  static bool isRequired() { return true; }
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+};
+
+struct KGPUPrepareSIMTPass : PassInfoMixin<KGPUPrepareSIMTPass> {
+  static bool isRequired() { return true; }
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+};
+
+struct KGPULowerDivergencePass : PassInfoMixin<KGPULowerDivergencePass> {
+  static bool isRequired() { return true; }
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+};
+
 ModulePass *createKGPUVerifyInputLegacyPass();
 ModulePass *createKGPUPrepareDeviceLibLegacyPass();
 ModulePass *createKGPUProtectFPLegacyPass();
 ModulePass *createKGPUInferAddressSpacesLegacyPass();
 ModulePass *createKGPULowerKernelArgsLegacyPass();
 ModulePass *createKGPUVerifyIRLegacyPass();
+ModulePass *createKGPUUniformityAnalysisLegacyPass();
+ModulePass *createKGPUPrepareSIMTLegacyPass();
+ModulePass *createKGPULowerDivergenceLegacyPass();
 
 // Add the mandatory KGPU device IR pipeline. When EnableOpt is true, append
 // a restricted set of safe generic scalar optimizations.

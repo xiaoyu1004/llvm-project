@@ -25,4 +25,5 @@ let TargetPrefix = "kgpu" in {
   def int_kgpu_dp4a_s8 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.dp4a.s8">;
   def int_kgpu_dp4a_u8s8 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.dp4a.u8s8">;
   def int_kgpu_prmt : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.prmt">;
+  def int_kgpu_barrier : Intrinsic<[], [], [IntrConvergent, IntrHasSideEffects], "llvm.kgpu.barrier">;
 }

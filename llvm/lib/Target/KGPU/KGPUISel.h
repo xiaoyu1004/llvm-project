@@ -11,12 +11,14 @@
 
 #include "KGPUInstrInfo.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/Compiler.h"
 #include <cstdint>
+#include <vector>
 
 namespace llvm {
 
@@ -56,8 +58,14 @@ private:
     bool Valid = false;
   };
 
+  enum CFGKind { CFGSimple = 0, CFGUniform = 1, CFGState = 2 };
+
   MachineFunction *MF = nullptr;
   MachineBasicBlock *MBB = nullptr;
+  CFGKind CFGMode = CFGSimple;
+  DenseMap<const BasicBlock *, MachineBasicBlock *> BBM;
+  std::vector<MachineBasicBlock *> LayoutOrder;
+  Register StateReg;
   const KGPUInstrInfo *TII = nullptr;
   MachineRegisterInfo *MRI = nullptr;
   DenseMap<const Value *, ValueRef> Values;
@@ -144,6 +152,20 @@ private:
   unsigned cmpCode(CmpInst::Predicate P, bool &Unsigned) const;
   bool isBodyBlock(BasicBlock *B, BasicBlock *Join);
   bool isVoidReturn(BasicBlock &BB);
+  bool isUniformCFGValue(const Value *V, SmallPtrSetImpl<const Value *> &Vis);
+  bool canUseSimpleCFG(Function &F);
+  bool isUniformCFG(Function &F);
+  void selectComplexKernel(Function &F);
+  void selectUniformCFG(Function &F);
+  void selectStateMachine(Function &F);
+  MachineBasicBlock *createMBB();
+  void startMBB(MachineBasicBlock *B);
+  void finishLayout();
+  void emitUncondBRA(MachineBasicBlock *Target);
+  void emitCondBRA(Register Guard, bool Invert, MachineBasicBlock *Target,
+                   MachineBasicBlock *Fallthrough);
+  Register emitVoteU(const PredRef &P, unsigned Sub);
+  void emitStateConst(Register State, uint32_t Id);
   void selectKernel(Function &F);
 };
 

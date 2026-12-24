@@ -40,6 +40,8 @@ class KGPUAsmPrinter : public AsmPrinter {
 
   void checkAndCollectResources(MachineFunction &MF);
   void writeLine(const Twine &S) { OutStreamer->emitRawText(S + "\n"); }
+  std::string regName(Register R) const;
+  void emitRawBranchOrVote(const MachineInstr *MI);
 
 public:
   explicit KGPUAsmPrinter(TargetMachine &TM,
@@ -59,7 +61,11 @@ public:
       MF->setSection(TM.getObjFileLowering()->getTextSection());
   }
   void emitFunctionEntryLabel() override {}
-  void emitBasicBlockStart(const MachineBasicBlock &) override {}
+  void emitBasicBlockStart(const MachineBasicBlock &MBB) override {
+    if (!EmitCurrentKernel || !MF || MF->size() <= 1)
+      return;
+    writeLine("KBB" + Twine(MBB.getNumber()) + ":");
+  }
   void emitBasicBlockEnd(const MachineBasicBlock &) override {}
   void emitFunctionBodyStart() override;
   void emitFunctionBodyEnd() override;
@@ -141,6 +147,8 @@ void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
       case KGPU::UISETPI:
       case KGPU::VOTEU:
       case KGPU::UMSK:
+      case KGPU::BRA:
+      case KGPU::VOTEU_R:
       case KGPU::FADD_R:
       case KGPU::FADD_UR:
       case KGPU::LDG:
@@ -289,9 +297,83 @@ void KGPUAsmPrinter::emitFunctionBodyEnd() {
   EmitCurrentKernel = false;
 }
 
+std::string KGPUAsmPrinter::regName(Register R) const {
+  MCRegister MR = R.asMCReg();
+  unsigned Enc = TM.getMCRegisterInfo()->getEncodingValue(MR);
+  if (KGPU::GPR32RegClass.contains(MR)) {
+    if (MR == KGPU::RZ)
+      return "RZ";
+    return ("R" + Twine(Enc)).str();
+  }
+  if (KGPU::UR32RegClass.contains(MR)) {
+    if (MR == KGPU::URZ)
+      return "URZ";
+    return ("UR" + Twine(Enc)).str();
+  }
+  if (KGPU::PREDRegClass.contains(MR)) {
+    if (MR == KGPU::PT)
+      return "PT";
+    return ("P" + Twine(Enc)).str();
+  }
+  if (KGPU::UPREDRegClass.contains(MR)) {
+    if (MR == KGPU::UPT)
+      return "UPT";
+    return ("UP" + Twine(Enc)).str();
+  }
+  report_fatal_error("KGPU: unknown register in raw printer", false);
+}
+
+void KGPUAsmPrinter::emitRawBranchOrVote(const MachineInstr *MI) {
+  unsigned Op = MI->getOpcode();
+  if (Op == KGPU::BRA) {
+    const MachineBasicBlock *Parent = MI->getParent();
+    int64_t Target = MI->getOperand(0).getImm();
+    if (Parent && !Parent->succ_empty())
+      Target = (*Parent->succ_begin())->getNumber();
+    int64_t Sub = MI->getOperand(1).getImm();
+    Register Guard = MI->getOperand(2).getReg();
+    int64_t Inv = MI->getOperand(3).getImm();
+    std::string S = "\t";
+    if (Guard != KGPU::UPT || Inv)
+      S += (Inv ? "@!" : "@") + regName(Guard) + " ";
+    S += "BRA";
+    if (Sub == 1)
+      S += ".EMP";
+    else if (Sub == 2)
+      S += ".NEMP";
+    S += " KBB" + std::to_string(Target);
+    writeLine(S);
+    return;
+  }
+  Register Dst = MI->getOperand(0).getReg();
+  Register Up = MI->getOperand(1).getReg();
+  Register Ps = MI->getOperand(2).getReg();
+  int64_t Inv = MI->getOperand(3).getImm();
+  int64_t Sub = MI->getOperand(4).getImm();
+  Register Guard = MI->getOperand(5).getReg();
+  int64_t GInv = MI->getOperand(6).getImm();
+  std::string S = "\t";
+  if (Guard != KGPU::UPT || GInv)
+    S += (GInv ? "@!" : "@") + regName(Guard) + " ";
+  S += "VOTEU";
+  if (Sub == 1)
+    S += ".ALL";
+  else if (Sub == 2)
+    S += ".EQ";
+  S += " " + regName(Dst) + ", " + regName(Up) + ", ";
+  if (Inv)
+    S += "!";
+  S += regName(Ps);
+  writeLine(S);
+}
+
 void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (!EmitCurrentKernel)
     return;
+  if (MI->getOpcode() == KGPU::BRA || MI->getOpcode() == KGPU::VOTEU_R) {
+    emitRawBranchOrVote(MI);
+    return;
+  }
   MCInst MCI;
   KGPUMCInstLower Lowerer(*this);
   Lowerer.lower(MI, MCI);

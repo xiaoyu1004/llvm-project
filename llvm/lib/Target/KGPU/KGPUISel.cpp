@@ -28,6 +28,8 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
+
 using namespace llvm;
 
 namespace llvm {
@@ -85,13 +87,25 @@ void KGPUISel::emitMOVImm(Register Dst, uint32_t Val, bool ZExt) {
 }
 
 Register KGPUISel::materializeConst(uint32_t Val) {
+  Register SavedGuard = GuardReg;
+  int64_t SavedInv = GuardInv;
+  if (CFGMode == CFGState) {
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+  }
+  auto Restore = [&]() {
+    GuardReg = SavedGuard;
+    GuardInv = SavedInv;
+  };
   Register Dst = newGPR();
   if (Val <= 0x7FFFFF || Val >= 0xFF800000) {
     emitMOVImm(Dst, Val & 0xFFFFFF, /*ZExt=*/false);
+    Restore();
     return Dst;
   }
   if (Val <= 0xFFFFFF) {
     emitMOVImm(Dst, Val, /*ZExt=*/true);
+    Restore();
     return Dst;
   }
   Register RLo = newGPR();
@@ -101,6 +115,7 @@ Register KGPUISel::materializeConst(uint32_t Val) {
   MIB.addReg(RLo);
   MIB.addImm(static_cast<int64_t>((Val >> 16) & 0xFFFF));
   addGuard(MIB);
+  Restore();
   return Dst;
 }
 
@@ -399,6 +414,22 @@ Register KGPUISel::asUR(const Value *V) {
 }
 
 KGPUISel::PredRef KGPUISel::getPred(const Value *V) {
+  if (CFGMode == CFGState) {
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+      if (CI->getBitWidth() == 1)
+        return PredRef{KGPU::PT, CI->isZero(), false};
+    }
+    if (V->getType()->isIntegerTy(1)) {
+      auto VIt = Values.find(V);
+      if (VIt != Values.end()) {
+        ValueRef R = VIt->second;
+        if (R.Bits == 1 || R.Bits == 32) {
+          Register G = R.Uniform ? asGPRVal(R) : R.Reg;
+          return emitSetpImm(G, 0, 3 /*NE*/, false);
+        }
+      }
+    }
+  }
   auto It = Preds.find(V);
   if (It != Preds.end())
     return It->second;
@@ -3258,7 +3289,721 @@ bool KGPUISel::isBodyBlock(BasicBlock *B, BasicBlock *Join) {
   return BI->getSuccessor(0) == Join;
 }
 
+
+bool KGPUISel::isUniformCFGValue(const Value *V,
+                                 SmallPtrSetImpl<const Value *> &Vis) {
+  if (isa<Constant>(V))
+    return true;
+  if (const auto *Phi = dyn_cast<PHINode>(V)) {
+    if (Vis.contains(Phi))
+      return true;
+    Vis.insert(Phi);
+    bool Ok = true;
+    for (const Value *In : Phi->incoming_values()) {
+      if (!isUniformCFGValue(In, Vis)) {
+        Ok = false;
+        break;
+      }
+    }
+    Vis.erase(Phi);
+    return Ok;
+  }
+  if (const auto *CI = dyn_cast<CallInst>(V)) {
+    if (const Function *Fn = CI->getCalledFunction()) {
+      StringRef N = Fn->getName();
+      if (N.starts_with("llvm.kgpu.param.load") ||
+          N == "llvm.kgpu.read.ctaid.x" || N == "llvm.kgpu.read.ctaid.y" ||
+          N == "llvm.kgpu.read.ctaid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.nctaid.x" ||
+          N == "llvm.kgpu.read.nctaid.y" ||
+          N == "llvm.kgpu.read.nctaid.z")
+        return true;
+      if (Fn->isIntrinsic()) {
+        for (const Use &Arg : CI->args())
+          if (!isUniformCFGValue(Arg.get(), Vis))
+            return false;
+        return true;
+      }
+    }
+    return false;
+  }
+  if (const auto *BO = dyn_cast<BinaryOperator>(V))
+    return isUniformCFGValue(BO->getOperand(0), Vis) &&
+           isUniformCFGValue(BO->getOperand(1), Vis);
+  if (const auto *Cmp = dyn_cast<ICmpInst>(V))
+    return isUniformCFGValue(Cmp->getOperand(0), Vis) &&
+           isUniformCFGValue(Cmp->getOperand(1), Vis);
+  if (const auto *Cast = dyn_cast<CastInst>(V))
+    return isUniformCFGValue(Cast->getOperand(0), Vis);
+  if (const auto *Sel = dyn_cast<SelectInst>(V))
+    return isUniformCFGValue(Sel->getCondition(), Vis) &&
+           isUniformCFGValue(Sel->getTrueValue(), Vis) &&
+           isUniformCFGValue(Sel->getFalseValue(), Vis);
+  if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+    for (const Use &Op : GEP->operands())
+      if (!isUniformCFGValue(Op.get(), Vis))
+        return false;
+    return true;
+  }
+  return false;
+}
+
+bool KGPUISel::canUseSimpleCFG(Function &F) {
+  if (F.size() > 3)
+    return false;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (isa<PHINode>(I))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool KGPUISel::isUniformCFG(Function &F) {
+  for (BasicBlock &BB : F) {
+    SmallPtrSet<const Value *, 16> Vis;
+    Instruction *T = BB.getTerminator();
+    if (!T)
+      return false;
+    if (auto *BI = dyn_cast<BranchInst>(T)) {
+      if (BI->isConditional() && !isUniformCFGValue(BI->getCondition(), Vis))
+        return false;
+    } else if (isa<ReturnInst>(T)) {
+    } else if (isa<UnreachableInst>(T)) {
+    } else if (isa<SwitchInst>(T)) {
+      return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+MachineBasicBlock *KGPUISel::createMBB() {
+  MachineBasicBlock *B = MF->CreateMachineBasicBlock();
+  MF->push_back(B);
+  return B;
+}
+
+void KGPUISel::startMBB(MachineBasicBlock *B) {
+  MBB = B;
+  LayoutOrder.push_back(B);
+}
+
+void KGPUISel::finishLayout() {
+  for (MachineBasicBlock *B : LayoutOrder)
+    MF->splice(MF->end(), B);
+}
+
+void KGPUISel::emitUncondBRA(MachineBasicBlock *Target) {
+  MachineInstrBuilder MIB = startMI(KGPU::BRA);
+  MIB.addImm(Target->getNumber());
+  MIB.addImm(0);
+  MIB.addReg(KGPU::UPT);
+  MIB.addImm(0);
+  MBB->addSuccessor(Target);
+}
+
+void KGPUISel::emitCondBRA(Register Guard, bool Invert,
+                           MachineBasicBlock *Target,
+                           MachineBasicBlock *Fallthrough) {
+  MachineInstrBuilder MIB = startMI(KGPU::BRA);
+  MIB.addImm(Target->getNumber());
+  MIB.addImm(0);
+  MIB.addReg(Guard);
+  MIB.addImm(Invert ? 1 : 0);
+  MBB->addSuccessor(Target);
+  if (Fallthrough && Fallthrough != Target)
+    MBB->addSuccessor(Fallthrough);
+}
+
+Register KGPUISel::emitVoteU(const PredRef &P, unsigned Sub) {
+  if (P.Uniform)
+    fail("uniform predicate cannot be voted in kernel '" +
+         MF->getFunction().getName() + "'");
+  Register Ur = newUR();
+  Register Up = newPred(true);
+  MachineInstrBuilder MIB = startMI(KGPU::VOTEU_R);
+  MIB.addReg(Ur, RegState::Define);
+  MIB.addReg(Up, RegState::Define);
+  MIB.addReg(P.Reg);
+  MIB.addImm(P.Neg ? 1 : 0);
+  MIB.addImm(Sub);
+  MIB.addReg(KGPU::UPT);
+  MIB.addImm(0);
+  return Up;
+}
+
+void KGPUISel::selectUniformCFG(Function &F) {
+  for (BasicBlock &BB : F) {
+    for (PHINode &Phi : BB.phis()) {
+      Type *Ty = Phi.getType();
+      unsigned Bits = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() : 32;
+      if (Bits == 64) {
+        Register Lo = newGPR();
+        Register Hi = newGPR();
+        Values[&Phi] = ValueRef{Lo, false, Hi, true, 64};
+      } else {
+        Register G = newGPR();
+        Values[&Phi] = ValueRef{G, false, Register(), false, Bits};
+      }
+    }
+  }
+
+  SmallVector<BasicBlock *, 16> RPO;
+  SmallPtrSet<BasicBlock *, 16> Seen;
+  std::function<void(BasicBlock *)> Dfs = [&](BasicBlock *B) {
+    if (!Seen.insert(B).second)
+      return;
+    for (BasicBlock *S : successors(B))
+      Dfs(S);
+    RPO.push_back(B);
+  };
+  Dfs(&F.getEntryBlock());
+  std::reverse(RPO.begin(), RPO.end());
+
+  BasicBlock *EntryIR0 = &F.getEntryBlock();
+  for (BasicBlock *BB : RPO) {
+    if (BB == EntryIR0)
+      BBM[BB] = MBB;
+    else
+      BBM[BB] = createMBB();
+  }
+
+  DenseMap<PHINode *, SmallVector<std::pair<MachineBasicBlock *, ValueRef>, 4>>
+      PhiIncoming;
+
+  auto CaptureIncoming = [&](BasicBlock *Pred, BasicBlock *Succ,
+                             MachineBasicBlock *PredMBB) {
+    for (PHINode &Phi : Succ->phis()) {
+      ValueRef Dst = Values[&Phi];
+      Value *Inc = Phi.getIncomingValueForBlock(Pred);
+      ValueRef Src = getVal(Inc);
+      if (Dst.Is64) {
+        if (!Src.Is64)
+          fail("64-bit PHI incoming value type mismatch in kernel '" +
+               MF->getFunction().getName() + "'");
+        Register Lo = asGPRVal(Src);
+        Register Hi = Src.Hi;
+        if (Hi == KGPU::RZ) {
+          Register Saved = GuardReg;
+          int64_t SavedInv = GuardInv;
+          GuardReg = KGPU::PT;
+          GuardInv = 0;
+          Hi = materializeConst(0);
+          GuardReg = Saved;
+          GuardInv = SavedInv;
+        }
+        PhiIncoming[&Phi].push_back(
+            {PredMBB, ValueRef{Lo, false, Hi, true, 64}});
+      } else {
+        Register G = asGPRVal(Src);
+        PhiIncoming[&Phi].push_back(
+            {PredMBB, ValueRef{G, false, Register(), false, Dst.Bits}});
+      }
+    }
+  };
+
+  auto AddMachinePHI = [&](MachineBasicBlock *B, Register Dst,
+                           ArrayRef<std::pair<MachineBasicBlock *, Register>>
+                               Incoming) {
+    MachineInstrBuilder MIB =
+        BuildMI(*B, B->begin(), DebugLoc(), TII->get(TargetOpcode::PHI));
+    MIB.addReg(Dst, RegState::Define);
+    for (const auto &Entry : Incoming) {
+      MIB.addReg(Entry.second);
+      MIB.addMBB(Entry.first);
+    }
+  };
+
+  // Pre-materialize all constants in the entry block so cached values
+  // dominate every use in the complex CFG.
+  BasicBlock *EntryIR = &F.getEntryBlock();
+  startMBB(BBM[EntryIR]);
+  GuardReg = KGPU::PT;
+  GuardInv = 0;
+  {
+    SmallPtrSet<const Value *, 32> Cached;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        for (Use &Op : I.operands()) {
+          const Value *V = Op.get();
+          if (!Cached.insert(V).second)
+            continue;
+          if (isa<ConstantInt>(V) || isa<ConstantFP>(V) ||
+              isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
+              isa<PoisonValue>(V))
+            getVal(V);
+        }
+      }
+    }
+  }
+  for (BasicBlock *BB : RPO) {
+    if (BB == EntryIR)
+      MBB = BBM[BB];
+    else
+      startMBB(BBM[BB]);
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    for (Instruction &I : *BB) {
+      if (isa<PHINode>(I))
+        continue;
+      if (I.isTerminator())
+        break;
+      if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+        PredRef P = getPred(Cmp);
+        Register G = predicateToGPR(P);
+        Values[Cmp] = ValueRef{G, false, Register(), false, 1};
+        continue;
+      }
+      selectInstruction(I);
+    }
+    Instruction *T = BB->getTerminator();
+    if (auto *RI = dyn_cast<ReturnInst>(T)) {
+      if (RI->getReturnValue())
+        fail("non-void return is not supported in kernel '" +
+             MF->getFunction().getName() + "'");
+      emitExit();
+      continue;
+    }
+    auto *BI = dyn_cast<BranchInst>(T);
+    if (!BI)
+      fail("unsupported terminator in kernel '" + MF->getFunction().getName() +
+           "'");
+    if (BI->isUnconditional()) {
+      BasicBlock *S = BI->getSuccessor(0);
+      CaptureIncoming(BB, S, BBM[BB]);
+      emitUncondBRA(BBM[S]);
+      continue;
+    }
+    BasicBlock *ThenBB = BI->getSuccessor(0);
+    BasicBlock *ElseBB = BI->getSuccessor(1);
+    if (ThenBB == ElseBB) {
+      CaptureIncoming(BB, ThenBB, BBM[BB]);
+      emitUncondBRA(BBM[ThenBB]);
+      continue;
+    }
+    PredRef P = getPred(BI->getCondition());
+    if (P.Reg == KGPU::PT) {
+      BasicBlock *Taken = P.Neg ? ElseBB : ThenBB;
+      CaptureIncoming(BB, Taken, BBM[BB]);
+      emitUncondBRA(BBM[Taken]);
+      continue;
+    }
+    Register Guard;
+    bool Inv = false;
+    if (P.Uniform) {
+      Guard = P.Reg;
+      Inv = P.Neg;
+    } else {
+      Guard = emitVoteU(P, 0);
+    }
+    MachineBasicBlock *EdgeF = createMBB();
+    MachineBasicBlock *EdgeT = createMBB();
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    CaptureIncoming(BB, ElseBB, EdgeF);
+    CaptureIncoming(BB, ThenBB, EdgeT);
+    emitCondBRA(Guard, Inv, EdgeT, EdgeF);
+    MBB = EdgeF;
+    LayoutOrder.push_back(EdgeF);
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    emitUncondBRA(BBM[ElseBB]);
+    MBB = EdgeT;
+    LayoutOrder.push_back(EdgeT);
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    emitUncondBRA(BBM[ThenBB]);
+  }
+
+  for (BasicBlock *BB : RPO) {
+    for (PHINode &Phi : BB->phis()) {
+      ValueRef Dst = Values[&Phi];
+      SmallVector<std::pair<MachineBasicBlock *, Register>, 4> LoIns;
+      SmallVector<std::pair<MachineBasicBlock *, Register>, 4> HiIns;
+      for (const auto &In : PhiIncoming[&Phi]) {
+        if (Dst.Is64) {
+          LoIns.push_back({In.first, In.second.Reg});
+          HiIns.push_back({In.first, In.second.Hi});
+        } else {
+          LoIns.push_back({In.first, In.second.Reg});
+        }
+      }
+      if (LoIns.empty())
+        continue;
+      AddMachinePHI(BBM[BB], Dst.Reg, LoIns);
+      if (Dst.Is64)
+        AddMachinePHI(BBM[BB], Dst.Hi, HiIns);
+    }
+  }
+}
+
+void KGPUISel::selectStateMachine(Function &F) {
+  DenseMap<const PHINode *, ValueRef> PhiHeaders;
+  for (BasicBlock &BB : F) {
+    for (PHINode &Phi : BB.phis()) {
+      Type *Ty = Phi.getType();
+      unsigned Bits = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() : 32;
+      ValueRef H;
+      if (Bits == 64) {
+        Register Lo = newGPR();
+        Register Hi = newGPR();
+        H = ValueRef{Lo, false, Hi, true, 64};
+      } else {
+        Register G = newGPR();
+        H = ValueRef{G, false, Register(), false, Bits};
+      }
+      PhiHeaders[&Phi] = H;
+      Values[&Phi] = H;
+    }
+  }
+
+  SmallVector<BasicBlock *, 16> RPO;
+  SmallPtrSet<BasicBlock *, 16> Seen;
+  std::function<void(BasicBlock *)> Dfs = [&](BasicBlock *B) {
+    if (!Seen.insert(B).second)
+      return;
+    for (BasicBlock *S : successors(B))
+      Dfs(S);
+    RPO.push_back(B);
+  };
+  Dfs(&F.getEntryBlock());
+  std::reverse(RPO.begin(), RPO.end());
+  DenseMap<const BasicBlock *, unsigned> BBId;
+  for (unsigned i = 0; i < RPO.size(); ++i)
+    BBId[RPO[i]] = i + 1;
+  unsigned EntryId = BBId[&F.getEntryBlock()];
+
+  // Values defined in one IR block and used in another block must survive
+  // arbitrary iterations and lane masks; give each such value a loop-carried
+  // header PHI and update it with a full-lane SEL at its definition block.
+  SmallPtrSet<const Instruction *, 32> Persistent;
+  for (BasicBlock *B : RPO) {
+    for (Instruction &I : *B) {
+      if (I.getType()->isVoidTy() || isa<PHINode>(I) || I.isTerminator())
+        continue;
+      bool Cross = false;
+      for (User *U : I.users()) {
+        if (auto *UI = dyn_cast<Instruction>(U)) {
+          if (UI->getParent() != B || isa<PHINode>(UI)) {
+            Cross = true;
+            break;
+          }
+        }
+      }
+      if (Cross)
+        Persistent.insert(&I);
+    }
+  }
+  DenseMap<const Instruction *, ValueRef> PersistHeaders;
+  DenseMap<const Instruction *, ValueRef> PersistInits;
+  for (const Instruction *I : Persistent) {
+    Type *Ty = I->getType();
+    unsigned Bits = Ty->isIntegerTy() ? Ty->getIntegerBitWidth() : 32;
+    ValueRef H;
+    if (Bits == 64) {
+      Register Lo = newGPR();
+      Register Hi = newGPR();
+      H = ValueRef{Lo, false, Hi, true, 64};
+    } else {
+      Register G = newGPR();
+      H = ValueRef{G, false, Register(), false, Bits};
+    }
+    PersistHeaders[I] = H;
+  }
+
+  MachineBasicBlock *EntryMBB = MBB;
+  MachineBasicBlock *LoopMBB = createMBB();
+  MachineBasicBlock *BackMBB = createMBB();
+  MachineBasicBlock *ExitMBB = createMBB();
+
+  auto AddMachinePHI = [&](MachineBasicBlock *B, Register Dst,
+                           ArrayRef<std::pair<MachineBasicBlock *, Register>>
+                               Incoming) {
+    MachineInstrBuilder MIB =
+        BuildMI(*B, B->begin(), DebugLoc(), TII->get(TargetOpcode::PHI));
+    MIB.addReg(Dst, RegState::Define);
+    for (const auto &Entry : Incoming) {
+      MIB.addReg(Entry.second);
+      MIB.addMBB(Entry.first);
+    }
+  };
+
+  startMBB(EntryMBB);
+  GuardReg = KGPU::PT;
+  GuardInv = 0;
+
+  // Pre-materialize all constants outside the dispatch loop.
+  {
+    SmallPtrSet<const Value *, 32> Cached;
+    for (BasicBlock *BB : RPO) {
+      for (Instruction &I : *BB) {
+        for (Use &Op : I.operands()) {
+          const Value *V = Op.get();
+          if (!Cached.insert(V).second)
+            continue;
+          if (isa<ConstantInt>(V) || isa<ConstantFP>(V) ||
+              isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
+              isa<PoisonValue>(V))
+            getVal(V);
+        }
+      }
+    }
+  }
+
+  Register StateInit = newGPR();
+  emitMOVImm(StateInit, EntryId, /*ZExt=*/false);
+  DenseMap<const PHINode *, ValueRef> PhiInits;
+  for (BasicBlock *BB : RPO) {
+    for (PHINode &Phi : BB->phis()) {
+      ValueRef H = PhiHeaders[&Phi];
+      ValueRef Init;
+      if (H.Is64) {
+        Register Lo = newGPR();
+        Register Hi = newGPR();
+        emitMOVImm(Lo, 0, false);
+        emitMOVImm(Hi, 0, false);
+        Init = ValueRef{Lo, false, Hi, true, 64};
+      } else {
+        Register G = newGPR();
+        emitMOVImm(G, 0, false);
+        Init = ValueRef{G, false, Register(), false, H.Bits};
+      }
+      PhiInits[&Phi] = Init;
+    }
+  }
+  for (const Instruction *I : Persistent) {
+    ValueRef H = PersistHeaders[I];
+    ValueRef Init;
+    if (H.Is64) {
+      Register Lo = newGPR();
+      Register Hi = newGPR();
+      emitMOVImm(Lo, 0, false);
+      emitMOVImm(Hi, 0, false);
+      Init = ValueRef{Lo, false, Hi, true, 64};
+    } else {
+      Register G = newGPR();
+      emitMOVImm(G, 0, false);
+      Init = ValueRef{G, false, Register(), false, H.Bits};
+    }
+    PersistInits[I] = Init;
+  }
+  emitUncondBRA(LoopMBB);
+
+  MBB = LoopMBB;
+  LayoutOrder.push_back(LoopMBB);
+  GuardReg = KGPU::PT;
+  GuardInv = 0;
+  Register StateHeader = newGPR();
+  StateReg = StateHeader;
+
+  auto EmitSEL = [&](Register A, Register B, const PredRef &P) {
+    Register SavedGuard = GuardReg;
+    int64_t SavedInv = GuardInv;
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    Register D = emitSel(A, B, false, P);
+    GuardReg = SavedGuard;
+    GuardInv = SavedInv;
+    return D;
+  };
+
+  auto UpdatePHIs = [&](BasicBlock *From, BasicBlock *To, const PredRef &Pedge) {
+    for (PHINode &Phi : To->phis()) {
+      ValueRef Dst = Values[&Phi];
+      Value *Inc = Phi.getIncomingValueForBlock(From);
+      ValueRef Src = getVal(Inc);
+      if (Dst.Is64) {
+        if (!Src.Is64)
+          fail("64-bit PHI incoming value type mismatch in kernel '" +
+               MF->getFunction().getName() + "'");
+        GuardReg = KGPU::PT;
+        GuardInv = 0;
+        Register Lo = asGPRVal(Src);
+        Register Hi = Src.Hi;
+        if (Hi == KGPU::RZ)
+          Hi = materializeConst(0);
+        Register Nlo = EmitSEL(Lo, Dst.Reg, Pedge);
+        Register Nhi = EmitSEL(Hi, Dst.Hi, Pedge);
+        Values[&Phi] = ValueRef{Nlo, false, Nhi, true, 64};
+      } else {
+        GuardReg = KGPU::PT;
+        GuardInv = 0;
+        Register S = asGPRVal(Src);
+        Register N = EmitSEL(S, Dst.Reg, Pedge);
+        Values[&Phi] = ValueRef{N, false, Register(), false, Dst.Bits};
+      }
+    }
+  };
+
+  auto UpdateEdge = [&](BasicBlock *From, BasicBlock *To, const PredRef &Pedge,
+                        unsigned TargetState) {
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    Register TId = materializeConst(TargetState);
+    Register NewState = EmitSEL(TId, StateReg, Pedge);
+    StateReg = NewState;
+    if (To)
+      UpdatePHIs(From, To, Pedge);
+  };
+
+  bool SavedNoDefer = ForceNoDefer;
+  ForceNoDefer = true;
+  for (BasicBlock *B : RPO) {
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    PredRef PBlock = emitSetpImm(StateReg, static_cast<int64_t>(BBId[B]), 2,
+                                 false);
+    GuardReg = PBlock.Reg;
+    GuardInv = 0;
+    for (Instruction &I : *B) {
+      if (isa<PHINode>(I))
+        continue;
+      if (I.isTerminator())
+        break;
+      if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+        PredRef P = getPred(Cmp);
+        Register G = predicateToGPR(P);
+        Preds.erase(Cmp);
+        Values[Cmp] = ValueRef{G, false, Register(), false, 1};
+      } else {
+        selectInstruction(I);
+        if (I.getType()->isIntegerTy(1) && !Values.count(&I)) {
+          PredRef P = getPred(&I);
+          Register G = predicateToGPR(P);
+          Preds.erase(&I);
+          Values[&I] = ValueRef{G, false, Register(), false, 1};
+        }
+      }
+      if (Persistent.contains(&I)) {
+        ValueRef Local = getVal(&I);
+        ValueRef Cur = PersistHeaders[&I];
+        if (Local.Is64) {
+          GuardReg = KGPU::PT;
+          GuardInv = 0;
+          Register Nlo = emitSel(Local.Reg, Cur.Reg, false, PBlock);
+          Register Nhi = emitSel(Local.Hi, Cur.Hi, false, PBlock);
+          Values[&I] = ValueRef{Nlo, false, Nhi, true, 64};
+        } else {
+          GuardReg = KGPU::PT;
+          GuardInv = 0;
+          Register G = asGPRVal(Local);
+          Register N = emitSel(G, Cur.Reg, false, PBlock);
+          Values[&I] = ValueRef{N, false, Register(), false, Local.Bits};
+        }
+        GuardReg = PBlock.Reg;
+        GuardInv = 0;
+      }
+    }
+    Instruction *T = B->getTerminator();
+    if (auto *RI = dyn_cast<ReturnInst>(T)) {
+      if (RI->getReturnValue())
+        fail("non-void return is not supported in kernel '" +
+             MF->getFunction().getName() + "'");
+      UpdateEdge(B, nullptr, PBlock, 0);
+      continue;
+    }
+    auto *BI = dyn_cast<BranchInst>(T);
+    if (!BI)
+      fail("unsupported terminator in kernel '" + MF->getFunction().getName() +
+           "'");
+    if (BI->isUnconditional()) {
+      BasicBlock *S = BI->getSuccessor(0);
+      UpdateEdge(B, S, PBlock, BBId[S]);
+      continue;
+    }
+    BasicBlock *TBB = BI->getSuccessor(0);
+    BasicBlock *FBB = BI->getSuccessor(1);
+    if (TBB == FBB) {
+      UpdateEdge(B, TBB, PBlock, BBId[TBB]);
+      continue;
+    }
+    GuardReg = PBlock.Reg;
+    GuardInv = 0;
+    PredRef Pcond = getPred(BI->getCondition());
+    if (Pcond.Reg == KGPU::PT) {
+      BasicBlock *Taken = Pcond.Neg ? FBB : TBB;
+      UpdateEdge(B, Taken, PBlock, BBId[Taken]);
+      continue;
+    }
+    GuardReg = KGPU::PT;
+    GuardInv = 0;
+    PredRef PedgeT = combinePreds(PBlock, Pcond, 0);
+    PredRef PcondInv = Pcond;
+    PcondInv.Neg = !PcondInv.Neg;
+    PredRef PedgeF = combinePreds(PBlock, PcondInv, 0);
+    UpdateEdge(B, TBB, PedgeT, BBId[TBB]);
+    UpdateEdge(B, FBB, PedgeF, BBId[FBB]);
+  }
+  ForceNoDefer = SavedNoDefer;
+
+  GuardReg = KGPU::PT;
+  GuardInv = 0;
+  PredRef PDone = emitSetpImm(StateReg, 0, 2, false);
+  Register UpDone = emitVoteU(PDone, 1);
+  emitCondBRA(UpDone, true, BackMBB, ExitMBB);
+
+  MBB = ExitMBB;
+  LayoutOrder.push_back(ExitMBB);
+  GuardReg = KGPU::PT;
+  GuardInv = 0;
+  emitExit();
+
+  MBB = BackMBB;
+  LayoutOrder.push_back(BackMBB);
+  GuardReg = KGPU::PT;
+  GuardInv = 0;
+  emitUncondBRA(LoopMBB);
+
+  AddMachinePHI(LoopMBB, StateHeader,
+                {{EntryMBB, StateInit}, {BackMBB, StateReg}});
+  for (BasicBlock *BB : RPO) {
+    for (PHINode &Phi : BB->phis()) {
+      ValueRef H = PhiHeaders[&Phi];
+      ValueRef I = PhiInits[&Phi];
+      ValueRef L = Values[&Phi];
+      AddMachinePHI(LoopMBB, H.Reg,
+                    {{EntryMBB, I.Reg}, {BackMBB, L.Reg}});
+      if (H.Is64)
+        AddMachinePHI(LoopMBB, H.Hi,
+                      {{EntryMBB, I.Hi}, {BackMBB, L.Hi}});
+    }
+  }
+  for (const Instruction *I : Persistent) {
+    ValueRef H = PersistHeaders[I];
+    ValueRef Init = PersistInits[I];
+    ValueRef L = Values[I];
+    AddMachinePHI(LoopMBB, H.Reg,
+                  {{EntryMBB, Init.Reg}, {BackMBB, L.Reg}});
+    if (H.Is64)
+      AddMachinePHI(LoopMBB, H.Hi,
+                    {{EntryMBB, Init.Hi}, {BackMBB, L.Hi}});
+  }
+}
+
+void KGPUISel::selectComplexKernel(Function &F) {
+  for (BasicBlock &BB : F) {
+    if (BB.empty() || !BB.getTerminator())
+      fail("malformed basic block in kernel '" + F.getName() + "'");
+    if (isa<SwitchInst>(BB.getTerminator()))
+      fail("switch is not lowered before KGPU selection in kernel '" +
+           F.getName() + "'");
+  }
+  CFGMode = isUniformCFG(F) ? CFGUniform : CFGState;
+  if (CFGMode == CFGUniform)
+    selectUniformCFG(F);
+  else
+    selectStateMachine(F);
+  finishLayout();
+}
+
 void KGPUISel::selectKernel(Function &F) {
+  if (!canUseSimpleCFG(F)) {
+    selectComplexKernel(F);
+    return;
+  }
   BasicBlock &Entry = F.getEntryBlock();
   for (BasicBlock &BB : F) {
     if (BB.empty() || !BB.getTerminator())
