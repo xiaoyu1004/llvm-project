@@ -327,10 +327,13 @@ void KGPUAsmPrinter::emitFunctionBodyStart() {
                        false);
   writeLine(".smem " + Twine(alignUpKGPUShared(Shared)));
   unsigned ScratchSlots = MF.getFrameInfo().getObjectIndexEnd();
-  if (ScratchSlots != 0) {
+  if (ScratchSlots != 0)
     writeLine(".scratch " + Twine(ScratchSlots));
-    writeLine(".hidden 2");
-  }
+  unsigned HiddenWords = ScratchSlots != 0 ? 2 : 0;
+  if (F.hasFnAttribute("kgpu.uses.module.base") && HiddenWords == 0)
+    HiddenWords = 1;
+  if (HiddenWords != 0)
+    writeLine(".hidden " + Twine(HiddenWords));
   EmitCurrentKernel = true;
   EmittedAnyKernel = true;
 }

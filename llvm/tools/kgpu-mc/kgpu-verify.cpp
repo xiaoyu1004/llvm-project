@@ -1,5 +1,6 @@
 //===-- kgpu-verify.cpp - Independent K-ISA verifier / control scheduler --===//
 
+#include "KGPUKgmod.h"
 #include "KGPURawAssembler.h"
 #include "MCTargetDesc/KGPUControl.h"
 #include "llvm/Support/CommandLine.h"
@@ -31,6 +32,8 @@ static cl::opt<bool> Enumerate("enumerate",
                                cl::init(false));
 static cl::opt<unsigned> MaxPaths("max-paths", cl::desc("Enumeration bound"),
                                   cl::init(100000));
+static cl::opt<bool> Kgmod("kgmod", cl::desc("Treat input as a kgmod v1 module"),
+                           cl::init(false));
 
 static bool atomicPublish(const std::string &Path, StringRef Data,
                           std::string &Err) {
@@ -75,6 +78,37 @@ int main(int argc, char **argv) {
   }
   StringRef Input = BufOrErr->get()->getBuffer();
   std::string Err;
+  bool LooksKgmod =
+      Input.size() >= 8 && Input.substr(0, 8) == StringRef("KGPUMOD\0", 8);
+  if (Kgmod || LooksKgmod) {
+    kgpukgmod::ParsedImage Image;
+    if (!kgpukgmod::verifyKgmod(
+            ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(Input.data()),
+                              Input.size()),
+            Image, Err)) {
+      errs() << "kgpu-verify: " << Err << "\n";
+      return 1;
+    }
+    uint64_t CodeBytes = 0;
+    unsigned CodeCount = 0;
+    unsigned GlobalCount = 0;
+    for (const auto &E : Image.Entries) {
+      if (E.Kind == kgpukgmod::KindCode) {
+        ++CodeCount;
+        CodeBytes += E.Size;
+      } else if (E.Kind == kgpukgmod::KindRodata ||
+                 E.Kind == kgpukgmod::KindData ||
+                 E.Kind == kgpukgmod::KindBss) {
+        ++GlobalCount;
+      }
+    }
+    outs() << "kgmod: ok entries=" << Image.EntryCount
+           << " code_entries=" << CodeCount << " code_bytes=" << CodeBytes
+           << " globals=" << GlobalCount
+           << " meta=" << (Image.HasMeta ? "yes" : "no")
+           << " debug=" << (Image.HasDebug ? "yes" : "no") << "\n";
+    return 0;
+  }
   if (Schedule) {
     std::vector<uint8_t> Raw;
     std::string Exact;

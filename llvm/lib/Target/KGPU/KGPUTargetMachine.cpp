@@ -40,6 +40,7 @@ public:
     addPass(createKGPUInferAddressSpacesLegacyPass());
     addPass(createKGPULowerAtomicsAndFencesLegacyPass());
     addPass(createKGPULowerKernelArgsLegacyPass());
+    addPass(createKGPULowerModuleGlobalsLegacyPass());
     addPass(createLowerSwitchPass());
     addPass(createKGPUUniformityAnalysisLegacyPass());
     addPass(createKGPUPrepareSIMTLegacyPass());
@@ -159,6 +160,10 @@ void KGPUTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         }
         if (Name == "kgpu-lower-kernel-args") {
           MPM.addPass(KGPULowerKernelArgsPass());
+          return true;
+        }
+        if (Name == "kgpu-lower-module-globals") {
+          MPM.addPass(KGPULowerModuleGlobalsPass());
           return true;
         }
         if (Name == "kgpu-verify-ir") {

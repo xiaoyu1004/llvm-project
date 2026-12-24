@@ -34,6 +34,7 @@ target_link_libraries(kgpu-emit PRIVATE
 add_llvm_tool(kgpu-verify
   kgpu-verify.cpp
   KGPURawAssembler.cpp
+  KGPUKgmod.cpp
   PARTIAL_SOURCES_INTENDED
   )
 target_link_libraries(kgpu-verify PRIVATE
@@ -41,4 +42,66 @@ target_link_libraries(kgpu-verify PRIVATE
   LLVMKGPUAsmParser
   LLVMKGPUDisassembler
   LLVMKGPUInfo
+  )
+
+add_llvm_tool(kgpu-pack
+  kgpu-pack.cpp
+  KGPUKgmod.cpp
+  PARTIAL_SOURCES_INTENDED
+  )
+target_link_libraries(kgpu-pack PRIVATE
+  LLVMKGPUDesc
+  LLVMKGPUAsmParser
+  LLVMKGPUDisassembler
+  LLVMKGPUInfo
+  )
+
+add_llvm_tool(kgpu-objdump
+  kgpu-objdump.cpp
+  KGPURawAssembler.cpp
+  KGPUKgmod.cpp
+  PARTIAL_SOURCES_INTENDED
+  )
+target_link_libraries(kgpu-objdump PRIVATE
+  LLVMKGPUDesc
+  LLVMKGPUAsmParser
+  LLVMKGPUDisassembler
+  LLVMKGPUInfo
+  )
+
+llvm_map_components_to_libnames(KGPU_LINK_LLVM_LIBS
+  Core
+  Support
+  BitReader
+  BitWriter
+  IRReader
+  Linker
+  Object
+  Passes
+  Analysis
+  TransformUtils
+  Target
+  TargetParser
+  MC
+  MCDisassembler
+  MCParser
+  CodeGen
+  AsmPrinter
+  SelectionDAG
+  GlobalISel
+  )
+
+add_llvm_tool(kgpu-link
+  kgpu-link.cpp
+  KGPURawAssembler.cpp
+  KGPUKgmod.cpp
+  PARTIAL_SOURCES_INTENDED
+  )
+target_link_libraries(kgpu-link PRIVATE
+  LLVMKGPUCodeGen
+  LLVMKGPUDesc
+  LLVMKGPUAsmParser
+  LLVMKGPUDisassembler
+  LLVMKGPUInfo
+  ${KGPU_LINK_LLVM_LIBS}
   )

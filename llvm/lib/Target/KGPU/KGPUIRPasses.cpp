@@ -52,6 +52,7 @@
 #include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 
 #include <algorithm>
+#include <map>
 
 using namespace llvm;
 
@@ -475,11 +476,17 @@ bool validateKernelMetadata(Module &M, SmallVectorImpl<KGPUKernelInfo> &Kernels,
 bool validateParamLoads(Module &M, ArrayRef<KGPUKernelInfo> Kernels) {
   DenseMap<Function *, DenseSet<unsigned>> Covered;
   for (const KGPUKernelInfo &KI : Kernels) {
+    Covered[KI.F];
     for (const KGPUArgInfo &AI : KI.Args) {
       unsigned FirstWord = AI.ByteOffset / 4;
       unsigned LastWord = (AI.ByteOffset + AI.ByteSize + 3) / 4;
       for (unsigned W = FirstWord; W != LastWord; ++W)
         Covered[KI.F].insert(W);
+    }
+    if (KI.F->hasFnAttribute("kgpu.uses.module.base")) {
+      unsigned HiddenWord = KI.ParamBytes / 4;
+      if (HiddenWord < KGPUMaxParamWords)
+        Covered[KI.F].insert(HiddenWord);
     }
   }
   for (Function &F : M) {
@@ -1818,6 +1825,266 @@ bool runLowerKernelArgs(Module &M) {
   return Changed;
 }
 
+bool isValidModuleGlobal(const GlobalVariable *GV) {
+  if (!GV || GV->isDeclaration())
+    return false;
+  unsigned AS = GV->getAddressSpace();
+  if (AS != 1 && AS != 4)
+    return false;
+  StringRef Name = GV->getName();
+  if (Name.empty() || Name.starts_with("llvm."))
+    return false;
+  if (GV->getSection() == "llvm.metadata")
+    return false;
+  if (Name == "threadIdx")
+    return false;
+  return true;
+}
+
+bool getMetadataU64(Metadata *MD, uint64_t &Out) {
+  auto *CAM = dyn_cast<ConstantAsMetadata>(MD);
+  if (!CAM)
+    return false;
+  auto *CI = dyn_cast<ConstantInt>(CAM->getValue());
+  if (!CI)
+    return false;
+  Out = CI->getZExtValue();
+  return true;
+}
+
+uint64_t getModuleGlobalAlignment(const GlobalVariable *GV,
+                                  const DataLayout &DL) {
+  if (GV->getAlign())
+    return GV->getAlign()->value();
+  uint64_t A = DL.getABITypeAlign(GV->getValueType()).value();
+  return A == 0 ? 1 : A;
+}
+
+bool readGlobalOffsetMetadata(
+    Module &M, DenseMap<const GlobalVariable *, uint64_t> &Offsets) {
+  NamedMDNode *NM = M.getNamedMetadata("kgpu.global.offsets");
+  if (!NM)
+    return false;
+  for (MDNode *N : NM->operands()) {
+    if (!N || N->getNumOperands() != 2)
+      continue;
+    auto *Name = dyn_cast<MDString>(N->getOperand(0));
+    uint64_t Off = 0;
+    if (!Name || !getMetadataU64(N->getOperand(1), Off))
+      continue;
+    if (GlobalVariable *GV = M.getGlobalVariable(Name->getString(), true))
+      if (isValidModuleGlobal(GV))
+        Offsets[GV] = Off;
+  }
+  return !Offsets.empty();
+}
+
+void computeGlobalOffsets(Module &M,
+                          DenseMap<const GlobalVariable *, uint64_t> &Offsets) {
+  const DataLayout &DL = M.getDataLayout();
+  SmallVector<GlobalVariable *, 16> GVs;
+  for (GlobalVariable &GV : M.globals())
+    if (isValidModuleGlobal(&GV))
+      GVs.push_back(&GV);
+  llvm::sort(GVs, [](const GlobalVariable *A, const GlobalVariable *B) {
+    return A->getName() < B->getName();
+  });
+  uint64_t Cursor = 0;
+  for (GlobalVariable *GV : GVs) {
+    uint64_t Align = getModuleGlobalAlignment(GV, DL);
+    Cursor = ((Cursor + Align - 1) / Align) * Align;
+    Offsets[GV] = Cursor;
+    Cursor += DL.getTypeAllocSize(GV->getValueType()).getFixedValue();
+  }
+}
+
+bool analyzeModuleGlobalConstant(
+    const DataLayout &DL, Constant *C,
+    const DenseMap<const GlobalVariable *, uint64_t> &Offsets,
+    GlobalVariable *&GV, uint64_t &Off, unsigned &AS, std::string &Err) {
+  if (auto *G = dyn_cast<GlobalVariable>(C)) {
+    StringRef Name = G->getName();
+    if (G->isDeclaration()) {
+      unsigned GAS = G->getAddressSpace();
+      if ((GAS == 1 || GAS == 4) && !Name.starts_with("llvm.") &&
+          Name != "threadIdx")
+        Err = ("external module global '" + Name + "' has no definition")
+                  .str();
+      return false;
+    }
+    if (!isValidModuleGlobal(G))
+      return false;
+    auto It = Offsets.find(G);
+    if (It == Offsets.end()) {
+      Err = ("module global '" + Name + "' has no data layout offset").str();
+      return false;
+    }
+    GV = G;
+    Off = It->second;
+    AS = G->getAddressSpace();
+    return true;
+  }
+  auto *CE = dyn_cast<ConstantExpr>(C);
+  if (!CE || !CE->getType()->isPointerTy())
+    return false;
+  unsigned Opc = CE->getOpcode();
+  if (Opc == Instruction::AddrSpaceCast || Opc == Instruction::BitCast) {
+    auto *OC = dyn_cast<Constant>(CE->getOperand(0));
+    if (!OC || !OC->getType()->isPointerTy())
+      return false;
+    if (!analyzeModuleGlobalConstant(DL, OC, Offsets, GV, Off, AS, Err))
+      return false;
+    unsigned ResultAS = CE->getType()->getPointerAddressSpace();
+    if (ResultAS == 0) {
+      Err = ("generic address-space use of module global '" +
+             GV->getName() + "' must be inferred before codegen")
+                .str();
+      return false;
+    }
+    if (ResultAS != AS) {
+      Err = ("address-space cast of module global '" + GV->getName() +
+             "' to AS" + Twine(ResultAS) + " is unsupported")
+                .str();
+      return false;
+    }
+    return true;
+  }
+  if (Opc == Instruction::GetElementPtr) {
+    auto *GO = cast<GEPOperator>(CE);
+    auto *Base = dyn_cast<Constant>(GO->getPointerOperand());
+    if (!Base || !Base->getType()->isPointerTy())
+      return false;
+    if (!analyzeModuleGlobalConstant(DL, Base, Offsets, GV, Off, AS, Err))
+      return false;
+    APInt Delta(64, 0);
+    if (!GO->accumulateConstantOffset(DL, Delta)) {
+      Err = ("non-constant GEP offset on module global '" + GV->getName() +
+             "' is unsupported")
+                .str();
+      return false;
+    }
+    Off += Delta.getZExtValue();
+    return true;
+  }
+  return false;
+}
+
+bool runLowerModuleGlobals(Module &M) {
+  DenseMap<const GlobalVariable *, uint64_t> Offsets;
+  bool UseMetadata = readGlobalOffsetMetadata(M, Offsets);
+  if (UseMetadata) {
+    bool Complete = true;
+    for (GlobalVariable &GV : M.globals())
+      if (isValidModuleGlobal(&GV) && !Offsets.count(&GV))
+        Complete = false;
+    if (!Complete) {
+      Offsets.clear();
+      computeGlobalOffsets(M, Offsets);
+    }
+  } else {
+    computeGlobalOffsets(M, Offsets);
+  }
+  if (Offsets.empty())
+    return false;
+
+  struct PendingUse {
+    Instruction *I = nullptr;
+    unsigned OpIdx = 0;
+    uint64_t Off = 0;
+    unsigned AS = 0;
+  };
+  bool Changed = false;
+  Function *ParamLoadFn = nullptr;
+  for (Function &F : M) {
+    if (F.isDeclaration() || !F.hasFnAttribute("kgpu-kernel"))
+      continue;
+    SmallVector<PendingUse, 8> Uses;
+    for (Instruction &I : instructions(F)) {
+      for (unsigned Op = 0; Op < I.getNumOperands(); ++Op) {
+        Value *V = I.getOperand(Op);
+        if (!V->getType()->isPointerTy())
+          continue;
+        auto *C = dyn_cast<Constant>(V);
+        if (!C)
+          continue;
+        GlobalVariable *GV = nullptr;
+        uint64_t Off = 0;
+        unsigned AS = 0;
+        std::string Err;
+        if (!analyzeModuleGlobalConstant(M.getDataLayout(), C, Offsets, GV,
+                                         Off, AS, Err)) {
+          if (!Err.empty())
+            return kgpuError(M, I, Err);
+          continue;
+        }
+        Uses.push_back({&I, Op, Off, AS});
+      }
+    }
+    if (Uses.empty())
+      continue;
+
+    unsigned ParamWords = 0;
+    Attribute PW = F.getFnAttribute("kgpu.param.words");
+    if (!PW.isValid() || !PW.isStringAttribute() ||
+        PW.getValueAsString().getAsInteger(10, ParamWords))
+      return kgpuError(M, "kernel '" + F.getName() +
+                              "' is missing kgpu.param.words before module "
+                              "global lowering");
+    if (ParamWords >= KGPUMaxParamWords)
+      return kgpuError(M, "kernel '" + F.getName() +
+                              "' has no room for the hidden module_base "
+                              "parameter word");
+    unsigned CIdx = paramCIdx(ParamWords);
+    if (CIdx > KGPUMaxWindowWord)
+      return kgpuError(M, "hidden module_base constant window index c[" +
+                              Twine(CIdx) + "] is out of range");
+
+    if (!ParamLoadFn)
+      ParamLoadFn =
+          Intrinsic::getOrInsertDeclaration(&M, Intrinsic::kgpu_param_load_i32);
+    BasicBlock &Entry = F.getEntryBlock();
+    IRBuilder<> B(&*Entry.getFirstInsertionPt());
+    CallInst *BaseWord = B.CreateCall(ParamLoadFn, {B.getInt32(CIdx)},
+                                      "kgpu.module.base.word");
+    DenseMap<unsigned, Value *> BasePtrs;
+    std::map<std::pair<unsigned, uint64_t>, Value *> GepCache;
+    SmallVector<Value *, 8> Replacements;
+    for (const PendingUse &U : Uses) {
+      auto BIt = BasePtrs.find(U.AS);
+      Value *Base = nullptr;
+      if (BIt == BasePtrs.end()) {
+        Base = B.CreateIntToPtr(BaseWord,
+                                PointerType::get(M.getContext(), U.AS),
+                                "kgpu.module.base");
+        BasePtrs[U.AS] = Base;
+      } else {
+        Base = BIt->second;
+      }
+      Value *Ptr = Base;
+      if (U.Off != 0) {
+        if (U.Off > 0xFFFFFFFFull)
+          return kgpuError(M, "module global offset exceeds 32-bit address space");
+        auto Key = std::make_pair(U.AS, U.Off);
+        auto GIt = GepCache.find(Key);
+        if (GIt != GepCache.end()) {
+          Ptr = GIt->second;
+        } else {
+          Ptr = B.CreateGEP(B.getInt8Ty(), Base,
+                            {B.getInt32(static_cast<uint32_t>(U.Off))},
+                            "kgpu.global.ptr");
+          GepCache[Key] = Ptr;
+        }
+      }
+      Replacements.push_back(Ptr);
+    }
+    for (size_t I = 0, E = Uses.size(); I != E; ++I)
+      Uses[I].I->setOperand(Uses[I].OpIdx, Replacements[I]);
+    F.addFnAttr("kgpu.uses.module.base", "1");
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool runVerifyIR(Module &M) {
   std::string Reason;
   if (!validateModuleTarget(M, Reason))
@@ -2644,6 +2911,12 @@ PreservedAnalyses KGPUPrepareSIMTPass::run(Module &M, ModuleAnalysisManager &) {
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
+PreservedAnalyses KGPULowerModuleGlobalsPass::run(Module &M,
+                                                  ModuleAnalysisManager &) {
+  bool Changed = runLowerModuleGlobals(M);
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
 PreservedAnalyses KGPULowerDivergencePass::run(Module &M,
                                                ModuleAnalysisManager &) {
   for (Function &F : M) {
@@ -2704,6 +2977,11 @@ bool KGPULegacyModulePass<KGPULowerKernelArgsPass>::runOnModule(Module &M) {
 }
 
 template <>
+bool KGPULegacyModulePass<KGPULowerModuleGlobalsPass>::runOnModule(Module &M) {
+  return runLowerModuleGlobals(M);
+}
+
+template <>
 bool KGPULegacyModulePass<KGPUVerifyIRPass>::runOnModule(Module &M) {
   runVerifyIR(M);
   return false;
@@ -2739,6 +3017,7 @@ char KGPUProtectFPLegacyID = 0;
 char KGPUInferAddressSpacesLegacyID = 0;
 char KGPULowerAtomicsAndFencesLegacyID = 0;
 char KGPULowerKernelArgsLegacyID = 0;
+char KGPULowerModuleGlobalsLegacyID = 0;
 char KGPUVerifyIRLegacyID = 0;
 char KGPUUniformityAnalysisLegacyID = 0;
 char KGPUPrepareSIMTLegacyID = 0;
@@ -2776,6 +3055,11 @@ ModulePass *createKGPULowerKernelArgsLegacyPass() {
       KGPULowerKernelArgsLegacyID, "KGPU Lower Kernel Arguments");
 }
 
+ModulePass *createKGPULowerModuleGlobalsLegacyPass() {
+  return new KGPULegacyModulePass<KGPULowerModuleGlobalsPass>(
+      KGPULowerModuleGlobalsLegacyID, "KGPU Lower Module Globals");
+}
+
 ModulePass *createKGPUVerifyIRLegacyPass() {
   return new KGPULegacyModulePass<KGPUVerifyIRPass>(
       KGPUVerifyIRLegacyID, "KGPU Verify IR");
@@ -2803,6 +3087,7 @@ void addKGPUDevicePipeline(ModulePassManager &MPM, bool EnableOpt) {
   MPM.addPass(KGPUInferAddressSpacesPass());
   MPM.addPass(KGPULowerAtomicsAndFencesPass());
   MPM.addPass(KGPULowerKernelArgsPass());
+  MPM.addPass(KGPULowerModuleGlobalsPass());
   if (EnableOpt) {
     FunctionPassManager FPM;
     FPM.addPass(PromotePass());

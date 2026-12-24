@@ -1498,7 +1498,8 @@ void KGPUISel::emitMemOp(Value *Ptr, unsigned AS, unsigned Bytes,
          MF->getFunction().getName() + "'");
   Register BaseAddr = A.Base;
   bool UseUniform32 =
-      A.Uniform && AS == 1 && Bytes == 4 && Chunk == 4 && CacheBits == 0;
+      A.Uniform && (AS == 1 || AS == 4) && Bytes == 4 && Chunk == 4 &&
+      CacheBits == 0;
   if (!UseUniform32) {
     if (A.Uniform) {
       BaseAddr = newGPR();
@@ -1828,9 +1829,9 @@ void KGPUISel::selectLoad(LoadInst *LI) {
     fail("unsupported load width/type in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   unsigned AS = LI->getPointerAddressSpace();
-  if (AS != 1 && AS != 3)
+  if (AS != 1 && AS != 3 && AS != 4)
     fail("unsupported load address space AS" + Twine(AS) +
-         " in C05 only AS1/AS3 are supported (kernel '" +
+         " in C05 only AS1/AS3/AS4 are supported (kernel '" +
          MF->getFunction().getName() + "')");
   unsigned Bits = Ty->isIntegerTy()
                       ? Ty->getIntegerBitWidth()
