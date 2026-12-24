@@ -89,6 +89,9 @@ static cl::opt<std::string> EmitRawDir("emit-raw-dir",
 static cl::opt<std::string> EmitMeta("emit-meta",
                                      cl::desc("Emit canonical metadata JSON"),
                                      cl::value_desc("file"), cl::init(""));
+static cl::opt<std::string> EmitDebugMap(
+    "emit-debug-map", cl::desc("Emit PC-to-source debug map sidecar"),
+    cl::value_desc("file"), cl::init(""));
 static cl::opt<std::string> EmitHostObj(
     "emit-host-obj",
     cl::desc("Emit host x86-64 registration object embedding the kgmod"),
@@ -174,6 +177,100 @@ static bool getI32MD(Metadata *MD, uint32_t &Out) {
     return false;
   Out = static_cast<uint32_t>(CI->getZExtValue());
   return true;
+}
+
+static std::string jsonEscapeLocal(StringRef S) {
+  std::string Out;
+  Out.reserve(S.size() + 8);
+  for (unsigned char C : S) {
+    switch (C) {
+    case '"':
+      Out += "\\\"";
+      break;
+    case '\\':
+      Out += "\\\\";
+      break;
+    case '\n':
+      Out += "\\n";
+      break;
+    case '\r':
+      Out += "\\r";
+      break;
+    case '\t':
+      Out += "\\t";
+      break;
+    default:
+      if (C < 0x20) {
+        char Buf[8];
+        std::snprintf(Buf, sizeof(Buf), "\\u%04x", C);
+        Out += Buf;
+      } else {
+        Out.push_back(static_cast<char>(C));
+      }
+      break;
+    }
+  }
+  return Out;
+}
+
+struct SourcePC {
+  uint32_t MI = 0;
+  uint64_t PC = 0;
+  std::string File;
+  uint32_t Line = 0;
+  uint32_t Column = 0;
+  std::string Inline;
+};
+
+static void parseKasmSourceLoc(StringRef Text, std::vector<SourcePC> &Out) {
+  Out.clear();
+  std::string File;
+  std::string Inline;
+  uint32_t Line = 0, Column = 0;
+  bool Have = false;
+  uint32_t MI = 0;
+  size_t Pos = 0;
+  while (Pos <= Text.size()) {
+    size_t Eol = Text.find('\n', Pos);
+    StringRef Raw = (Eol == StringRef::npos) ? Text.drop_front(Pos)
+                                             : Text.slice(Pos, Eol);
+    Pos = (Eol == StringRef::npos) ? Text.size() + 1 : Eol + 1;
+    StringRef T = Raw.trim();
+    if (T.empty() || T[0] == '#' || T[0] == ';' || T.starts_with("//"))
+      continue;
+    if (T.starts_with(".loc ")) {
+      StringRef Rest = T.drop_front(5).trim();
+      SmallVector<StringRef, 4> Parts;
+      Rest.split(Parts, '\t');
+      if (Parts.size() >= 3) {
+        File = Parts[0].str();
+        uint32_t V = 0;
+        if (!Parts[1].getAsInteger(10, V))
+          Line = V;
+        V = 0;
+        if (!Parts[2].getAsInteger(10, V))
+          Column = V;
+        Inline = Parts.size() >= 4 ? Parts[3].str() : std::string();
+        Have = true;
+      }
+      continue;
+    }
+    if (T.starts_with("."))
+      continue;
+    if (T.ends_with(":"))
+      continue;
+    if (Have) {
+      SourcePC S;
+      S.MI = MI;
+      S.PC = uint64_t(MI) * 8u;
+      S.File = File;
+      S.Line = Line;
+      S.Column = Column;
+      S.Inline = Inline;
+      Out.push_back(std::move(S));
+    }
+    ++MI;
+  }
 }
 
 static StringRef getMDStringOrEmpty(Metadata *MD) {
@@ -1393,6 +1490,57 @@ int main(int argc, char **argv) {
   for (const auto &KV : KernelBySymbol)
     Kernels->addOperand(KV.second);
 
+  // Normalize and validate fixed block shape metadata from device TUs.
+  bool HasFixedBlock = false;
+  uint32_t ShapeX = 0, ShapeY = 0, ShapeZ = 0;
+  if (NamedMDNode *ShapeNM = Dest.getNamedMetadata("kgpu.block_shape")) {
+    for (MDNode *N : ShapeNM->operands()) {
+      if (!N || N->getNumOperands() != 3 ||
+          !isa<ConstantAsMetadata>(N->getOperand(0)) ||
+          !isa<ConstantAsMetadata>(N->getOperand(1)) ||
+          !isa<ConstantAsMetadata>(N->getOperand(2))) {
+        errs() << "kgpu-link: malformed !kgpu.block_shape metadata\n";
+        return 1;
+      }
+      uint32_t D[3] = {0, 0, 0};
+      for (unsigned I = 0; I != 3; ++I) {
+        auto *CI = dyn_cast<ConstantInt>(
+            cast<ConstantAsMetadata>(N->getOperand(I))->getValue());
+        if (!CI || CI->getBitWidth() != 32 || CI->getZExtValue() < 1 ||
+            CI->getZExtValue() > 256) {
+          errs() << "kgpu-link: invalid !kgpu.block_shape dimension\n";
+          return 1;
+        }
+        D[I] = static_cast<uint32_t>(CI->getZExtValue());
+      }
+      if (uint64_t{D[0]} * D[1] * D[2] > 256) {
+        errs() << "kgpu-link: !kgpu.block_shape exceeds 256 threads\n";
+        return 1;
+      }
+      if (!HasFixedBlock) {
+        ShapeX = D[0];
+        ShapeY = D[1];
+        ShapeZ = D[2];
+        HasFixedBlock = true;
+      } else if (ShapeX != D[0] || ShapeY != D[1] || ShapeZ != D[2]) {
+        errs() << "kgpu-link: ABI conflict: !kgpu.block_shape differs "
+                  "between TUs\n";
+        return 1;
+      }
+    }
+    if (HasFixedBlock) {
+      ShapeNM->clearOperands();
+      Metadata *Ops[] = {
+          ConstantAsMetadata::get(
+              ConstantInt::get(Type::getInt32Ty(Ctx), ShapeX)),
+          ConstantAsMetadata::get(
+              ConstantInt::get(Type::getInt32Ty(Ctx), ShapeY)),
+          ConstantAsMetadata::get(
+              ConstantInt::get(Type::getInt32Ty(Ctx), ShapeZ))};
+      ShapeNM->addOperand(MDNode::get(Ctx, Ops));
+    }
+  }
+
   // Resolve selected entries.
   struct EntryRef {
     Function *F = nullptr;
@@ -1538,6 +1686,10 @@ int main(int argc, char **argv) {
   Spec.Features = FeatureList;
   Spec.Globals = Globals;
   Spec.IncludeDebug = !NoDebug;
+  Spec.HasFixedBlock = HasFixedBlock;
+  Spec.FixedBlockX = ShapeX;
+  Spec.FixedBlockY = ShapeY;
+  Spec.FixedBlockZ = ShapeZ;
 
   if (!EmitKasmDir.empty() || !EmitRawDir.empty()) {
     if (!EmitKasmDir.empty()) {
@@ -1563,6 +1715,11 @@ int main(int argc, char **argv) {
     std::vector<uint8_t> Bytes;
   };
   std::vector<RawEmit> RawEmits;
+  struct SourceEntry {
+    std::string Symbol;
+    std::vector<SourcePC> PCs;
+  };
+  std::vector<SourceEntry> SourceEntries;
 
   for (const EntryRef &ER : Entries) {
     Function *F = ER.F;
@@ -1638,9 +1795,16 @@ int main(int argc, char **argv) {
     ES.Threads = Threads;
     ES.HiddenWords = KD.Hidden;
     ES.DynamicAlign = 64;
-    ES.Features = 0;
+    ES.Features = HasFixedBlock ? 0x2u : 0u;
     ES.Flags = FlagMain;
     ES.Args = Args;
+    if (!NoDebug) {
+      SourceEntry SE;
+      SE.Symbol = Sym;
+      parseKasmSourceLoc(Exact, SE.PCs);
+      if (!SE.PCs.empty())
+        SourceEntries.push_back(std::move(SE));
+    }
     if (ES.HiddenWords == 0 && KD.Scratch > 0) {
       errs() << "kgpu-link: entry '" << Sym
              << "' uses scratch without hidden words\n";
@@ -1674,6 +1838,40 @@ int main(int argc, char **argv) {
     }
   }
 
+  std::string SourceJson;
+  if (!NoDebug && !SourceEntries.empty()) {
+    std::ostringstream JS;
+    JS << "{\"version\":1,\"entries\":[";
+    for (size_t I = 0; I < SourceEntries.size(); ++I) {
+      if (I)
+        JS << ",";
+      JS << "{\"symbol\":\"" << jsonEscapeLocal(SourceEntries[I].Symbol)
+         << "\",\"pcs\":[";
+      for (size_t P = 0; P < SourceEntries[I].PCs.size(); ++P) {
+        const SourcePC &PC = SourceEntries[I].PCs[P];
+        if (P)
+          JS << ",";
+        JS << "{\"entry\":\"" << jsonEscapeLocal(SourceEntries[I].Symbol)
+           << "\",\"mi\":" << PC.MI << ",\"pc\":" << PC.PC
+           << ",\"file\":\"" << jsonEscapeLocal(PC.File) << "\",\"line\":"
+           << PC.Line << ",\"col\":" << PC.Column << ",\"inline\":\""
+           << jsonEscapeLocal(PC.Inline) << "\"}";
+      }
+      JS << "]}";
+    }
+    JS << "]}";
+    SourceJson = JS.str();
+    Spec.DebugSourceJson = SourceJson;
+  }
+  if (!EmitDebugMap.empty()) {
+    std::string Map = SourceJson.empty()
+                          ? std::string("{\"version\":1,\"entries\":[]}\n")
+                          : SourceJson + "\n";
+    if (!writeText(EmitDebugMap, Map, Err)) {
+      errs() << "kgpu-link: " << Err << "\n";
+      return 1;
+    }
+  }
   if (!EmitMeta.empty()) {
     std::string M = canonicalMetadataJson(Spec);
     if (M.empty()) {

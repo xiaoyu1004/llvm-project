@@ -1637,6 +1637,120 @@ bool inferAddressSpacesCore(Module &M) {
 
 namespace {
 
+bool readFixedBlockShape(Module &M, uint32_t &BX, uint32_t &BY, uint32_t &BZ) {
+  NamedMDNode *NM = M.getNamedMetadata("kgpu.block_shape");
+  if (!NM || NM->getNumOperands() == 0)
+    return false;
+  bool Have = false;
+  uint32_t Dims[3] = {0, 0, 0};
+  for (MDNode *N : NM->operands()) {
+    if (!N || N->getNumOperands() != 3 ||
+        !isa<ConstantAsMetadata>(N->getOperand(0)) ||
+        !isa<ConstantAsMetadata>(N->getOperand(1)) ||
+        !isa<ConstantAsMetadata>(N->getOperand(2))) {
+      kgpuError(M, "malformed !kgpu.block_shape metadata");
+      return false;
+    }
+    uint32_t Cur[3];
+    for (unsigned I = 0; I != 3; ++I) {
+      auto *CI = dyn_cast<ConstantInt>(
+          cast<ConstantAsMetadata>(N->getOperand(I))->getValue());
+      if (!CI || CI->getBitWidth() != 32 || CI->getZExtValue() < 1 ||
+          CI->getZExtValue() > 256) {
+        kgpuError(M, "invalid !kgpu.block_shape dimension");
+        return false;
+      }
+      Cur[I] = static_cast<uint32_t>(CI->getZExtValue());
+    }
+    if (uint64_t{Cur[0]} * Cur[1] * Cur[2] > 256) {
+      kgpuError(M, "!kgpu.block_shape product exceeds 256 threads per CTA");
+      return false;
+    }
+    if (!Have) {
+      Dims[0] = Cur[0];
+      Dims[1] = Cur[1];
+      Dims[2] = Cur[2];
+      Have = true;
+    } else if (Dims[0] != Cur[0] || Dims[1] != Cur[1] ||
+               Dims[2] != Cur[2]) {
+      kgpuError(M, "conflicting !kgpu.block_shape metadata in module");
+      return false;
+    }
+  }
+  BX = Dims[0];
+  BY = Dims[1];
+  BZ = Dims[2];
+  return Have;
+}
+
+bool lowerBlockShape(Module &M) {
+  uint32_t BX = 0, BY = 0, BZ = 0;
+  if (!readFixedBlockShape(M, BX, BY, BZ))
+    return false;
+  Function *PhysFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::kgpu_read_tid_x);
+  Type *I32 = Type::getInt32Ty(M.getContext());
+  bool Changed = false;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    SmallVector<CallInst *, 16> Calls;
+    for (Instruction &I : instructions(F)) {
+      auto *CI = dyn_cast<CallInst>(&I);
+      if (!CI)
+        continue;
+      Function *Callee = CI->getCalledFunction();
+      if (!Callee)
+        continue;
+      StringRef N = Callee->getName();
+      if (N == "llvm.kgpu.read.tid.x" || N == "llvm.kgpu.read.tid.y" ||
+          N == "llvm.kgpu.read.tid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.ntid.y" || N == "llvm.kgpu.read.ntid.z")
+        Calls.push_back(CI);
+    }
+    if (Calls.empty())
+      continue;
+    IRBuilder<> PB(&*F.getEntryBlock().getFirstInsertionPt());
+    CallInst *Phys = PB.CreateCall(PhysFn, {}, "kgpu.tid.phys");
+    auto Const = [&](uint32_t V) { return ConstantInt::get(I32, V); };
+    for (CallInst *Call : Calls) {
+      StringRef N = Call->getCalledFunction()->getName();
+      IRBuilder<> B(Call);
+      Value *Repl = nullptr;
+      if (N == "llvm.kgpu.read.tid.x") {
+        Repl = BX == 1 ? Const(0) : B.CreateURem(Phys, Const(BX));
+      } else if (N == "llvm.kgpu.read.tid.y") {
+        if (BY == 1) {
+          Repl = Const(0);
+        } else {
+          Value *Base = BX == 1 ? Phys : B.CreateUDiv(Phys, Const(BX));
+          Repl = B.CreateURem(Base, Const(BY));
+        }
+      } else if (N == "llvm.kgpu.read.tid.z") {
+        if (BZ == 1) {
+          Repl = Const(0);
+        } else {
+          uint32_t XY = BX * BY;
+          Repl = XY == 1 ? static_cast<Value *>(Phys)
+                         : B.CreateUDiv(Phys, Const(XY));
+        }
+      } else if (N == "llvm.kgpu.read.ntid.x") {
+        Repl = Const(BX);
+      } else if (N == "llvm.kgpu.read.ntid.y") {
+        Repl = Const(BY);
+      } else if (N == "llvm.kgpu.read.ntid.z") {
+        Repl = Const(BZ);
+      }
+      if (!Repl)
+        continue;
+      Call->replaceAllUsesWith(Repl);
+      Call->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 bool runLowerKernelArgs(Module &M) {
   SmallVector<KGPUKernelInfo, 4> Kernels;
   if (!validateKernelMetadata(M, Kernels, /*RequireLowered=*/false))
@@ -2479,7 +2593,8 @@ PreservedAnalyses KGPULowerAtomicsAndFencesPass::run(Module &M,
 
 PreservedAnalyses KGPULowerKernelArgsPass::run(Module &M,
                                                ModuleAnalysisManager &) {
-  bool Changed = runLowerKernelArgs(M);
+  bool Changed = lowerBlockShape(M);
+  Changed |= runLowerKernelArgs(M);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

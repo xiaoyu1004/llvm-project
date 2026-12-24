@@ -60,7 +60,7 @@ Register KGPUISel::newPred(bool Uniform) {
 }
 
 MachineInstrBuilder KGPUISel::startMI(unsigned Opcode) {
-  return BuildMI(*MBB, MBB->end(), DebugLoc(), TII->get(Opcode));
+  return BuildMI(*MBB, MBB->end(), CurrentDebugLoc, TII->get(Opcode));
 }
 
 void KGPUISel::addGuard(MachineInstrBuilder &MIB) {
@@ -4717,6 +4717,7 @@ void KGPUISel::selectBinary(BinaryOperator *BO) {
 void KGPUISel::selectInstruction(Instruction &I) {
   if (isa<DbgInfoIntrinsic>(I))
     return;
+  CurrentDebugLoc = I.getDebugLoc();
   if (auto *Freeze = dyn_cast<FreezeInst>(&I)) {
     Values[Freeze] = getVal(Freeze->getOperand(0));
     return;

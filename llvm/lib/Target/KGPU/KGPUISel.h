@@ -79,6 +79,7 @@ private:
   int64_t GuardInv = 0;
   bool ForceNoDefer = false;
   bool StrictFP = false;
+  DebugLoc CurrentDebugLoc;
 
   [[noreturn]] void fail(const Twine &Msg) const;
   bool isGuarded() const;

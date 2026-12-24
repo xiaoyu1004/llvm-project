@@ -27,6 +27,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include <array>
 #include <string>
 
@@ -39,8 +40,10 @@ class KGPUAsmPrinter : public AsmPrinter {
   unsigned CurrentWarps = 0;
   unsigned CurrentRegs = 0;
   bool EmittedAnyKernel = false;
+  std::string LastDebugLoc;
 
   void checkAndCollectResources(MachineFunction &MF);
+  void emitDebugLoc(const MachineInstr *MI);
   void writeLine(const Twine &S) { OutStreamer->emitRawText(S + "\n"); }
   std::string regName(Register R) const;
   void emitRawBranchOrVote(const MachineInstr *MI);
@@ -765,9 +768,34 @@ void KGPUAsmPrinter::emitRawC11(const MachineInstr *MI) {
   report_fatal_error("KGPU: unsupported C11 raw instruction", false);
 }
 
+void KGPUAsmPrinter::emitDebugLoc(const MachineInstr *MI) {
+  const DebugLoc &DL = MI->getDebugLoc();
+  if (!DL)
+    return;
+  const DILocation *Loc = DL.get();
+  std::string Key;
+  raw_string_ostream OS(Key);
+  OS << Loc->getFilename() << '\t' << Loc->getLine() << '\t'
+     << Loc->getColumn() << '\t';
+  bool FirstInline = true;
+  for (const DILocation *IA = Loc->getInlinedAt(); IA;
+       IA = IA->getInlinedAt()) {
+    if (!FirstInline)
+      OS << ';';
+    FirstInline = false;
+    OS << IA->getFilename() << '@' << IA->getLine() << ':' << IA->getColumn();
+  }
+  OS.flush();
+  if (Key == LastDebugLoc)
+    return;
+  LastDebugLoc = Key;
+  writeLine(".loc " + Key);
+}
+
 void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (!EmitCurrentKernel)
     return;
+  emitDebugLoc(MI);
   if (MI->getOpcode() == KGPU::BRA || MI->getOpcode() == KGPU::VOTEU_R) {
     emitRawBranchOrVote(MI);
     return;

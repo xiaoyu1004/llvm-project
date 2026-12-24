@@ -104,6 +104,11 @@ struct ModuleSpec {
   std::vector<EntrySpec> Entries;
   std::vector<GlobalSpec> Globals;
   bool IncludeDebug = true;
+  bool HasFixedBlock = false;
+  uint32_t FixedBlockX = 0;
+  uint32_t FixedBlockY = 0;
+  uint32_t FixedBlockZ = 0;
+  std::string DebugSourceJson;
 };
 
 struct ParsedArg {
@@ -154,6 +159,7 @@ struct ParsedImage {
   uint64_t StringSize = 0;
   std::vector<ParsedEntry> Entries;
   std::string MetaJson;
+  std::string DebugJson;
   bool HasDebug = false;
   bool HasMeta = false;
 };

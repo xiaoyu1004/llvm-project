@@ -268,10 +268,54 @@ public:
     llvm::Value *PopOk =
         B.CreateICmpEQ(PopRc, llvm::ConstantInt::get(I32Ty, 0));
 
+    llvm::BasicBlock *ShapeBB =
+        CGF.createBasicBlock("kgpu.shape", CGF.CurFn);
+    llvm::BasicBlock *RejectBB =
+        CGF.createBasicBlock("kgpu.reject", CGF.CurFn);
     llvm::BasicBlock *LaunchBB =
         CGF.createBasicBlock("kgpu.launch", CGF.CurFn);
     llvm::BasicBlock *EndBB = CGF.createBasicBlock("kgpu.end", CGF.CurFn);
-    B.CreateCondBr(PopOk, LaunchBB, EndBB);
+    B.CreateCondBr(PopOk, ShapeBB, EndBB);
+    B.SetInsertPoint(ShapeBB);
+    {
+      llvm::StructType *Dim3Ty =
+          llvm::StructType::get(I32Ty, I32Ty, I32Ty);
+      llvm::Value *BlockPtr = B.CreateStructGEP(LaunchConfigTy, CfgPtr, 3);
+      llvm::Value *BX = B.CreateAlignedLoad(
+          I32Ty, B.CreateStructGEP(Dim3Ty, BlockPtr, 0),
+          CharUnits::fromQuantity(4), "kgpu.block.x");
+      llvm::Value *BY = B.CreateAlignedLoad(
+          I32Ty, B.CreateStructGEP(Dim3Ty, BlockPtr, 1),
+          CharUnits::fromQuantity(4), "kgpu.block.y");
+      llvm::Value *BZ = B.CreateAlignedLoad(
+          I32Ty, B.CreateStructGEP(Dim3Ty, BlockPtr, 2),
+          CharUnits::fromQuantity(4), "kgpu.block.z");
+      const LangOptions &LO = CGM.getLangOpts();
+      llvm::Value *OK = nullptr;
+      if (LO.KGPUBlockX) {
+        OK = B.CreateAnd(
+            B.CreateAnd(
+                B.CreateICmpEQ(BX, llvm::ConstantInt::get(I32Ty, LO.KGPUBlockX)),
+                B.CreateICmpEQ(BY, llvm::ConstantInt::get(I32Ty, LO.KGPUBlockY))),
+            B.CreateICmpEQ(BZ,
+                           llvm::ConstantInt::get(I32Ty, LO.KGPUBlockZ)));
+      } else {
+        OK = B.CreateAnd(
+            B.CreateICmpEQ(BY, llvm::ConstantInt::get(I32Ty, 1)),
+            B.CreateICmpEQ(BZ, llvm::ConstantInt::get(I32Ty, 1)));
+      }
+      B.CreateCondBr(OK, LaunchBB, RejectBB);
+    }
+    B.SetInsertPoint(RejectBB);
+    {
+      llvm::FunctionType *RejectFTy =
+          llvm::FunctionType::get(I32Ty, {I32Ty}, false);
+      llvm::FunctionCallee RejectFn =
+          CGM.CreateRuntimeFunction(RejectFTy, "__kgpuRejectLaunch");
+      B.CreateCall(RejectFn,
+                   {llvm::ConstantInt::get(I32Ty, -20)});
+      B.CreateBr(EndBB);
+    }
     B.SetInsertPoint(LaunchBB);
 
     auto StoreField = [&](llvm::StructType *ST, llvm::Value *Base,

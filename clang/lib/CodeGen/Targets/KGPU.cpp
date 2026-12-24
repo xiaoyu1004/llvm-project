@@ -143,6 +143,14 @@ public:
       return;
 
     F->addFnAttr("kgpu-kernel");
+    if (M.getLangOpts().CUDAIsDevice && M.getLangOpts().KGPUBlockX) {
+      uint64_t Threads = uint64_t{M.getLangOpts().KGPUBlockX} *
+                         M.getLangOpts().KGPUBlockY *
+                         M.getLangOpts().KGPUBlockZ;
+      unsigned Warps = static_cast<unsigned>((Threads + 31) / 32);
+      F->addFnAttr("kgpu-warps", std::to_string(Warps));
+      F->addFnAttr("kgpu-max-threads", std::to_string(Threads));
+    }
     F->setCallingConv(llvm::CallingConv::C);
     if (!F->isDeclaration())
       M.addUsedGlobal(F);
@@ -152,6 +160,18 @@ public:
       CodeGenModule &CGM,
       const llvm::MapVector<GlobalDecl, StringRef> &MangledDeclNames)
       const override {
+    if (CGM.getLangOpts().CUDAIsDevice &&
+        CGM.getLangOpts().KGPUBlockX) {
+      llvm::LLVMContext &Ctx = CGM.getModule().getContext();
+      llvm::Metadata *Vals[] = {
+          intMD(Ctx, CGM.getLangOpts().KGPUBlockX),
+          intMD(Ctx, CGM.getLangOpts().KGPUBlockY),
+          intMD(Ctx, CGM.getLangOpts().KGPUBlockZ),
+      };
+      CGM.getModule()
+          .getOrInsertNamedMetadata("kgpu.block_shape")
+          ->addOperand(llvm::MDNode::get(Ctx, Vals));
+    }
     if (CGM.getLangOpts().KGPUStrictFP &&
         !CGM.getModule().getNamedMetadata("kgpu.fp_mode")) {
       llvm::LLVMContext &Ctx = CGM.getModule().getContext();

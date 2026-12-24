@@ -8383,6 +8383,8 @@ def fkgpu_cuda : Flag<["-"], "fkgpu-cuda">,
   MarshallingInfoFlag<LangOpts<"KGPUCUDA">>;
 def fkgpu_fp_mode_EQ : Joined<["-"], "fkgpu-fp-mode=">,
   HelpText<"Select KGPU floating-point mode (native or strict)">;
+def fkgpu_block_EQ : Joined<["-"], "fkgpu-block=">,
+  HelpText<"Select fixed KGPU block shape X,Y,Z">;
 def fcuda_include_gpubinary : Separate<["-"], "fcuda-include-gpubinary">,
   HelpText<"Incorporate CUDA device-side binary into host object file.">,
   MarshallingInfoString<CodeGenOpts<"CudaGpuBinaryFileName">>;

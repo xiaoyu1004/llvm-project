@@ -565,8 +565,13 @@ bool buildPlan(const ModuleSpec &InSpec, LayoutPlan &Plan, std::string &Err) {
        << ",\"cpu\":\"" << jsonEscape(Spec.Cpu) << "\""
        << ",\"fp_mode\":\"" << jsonEscape(Spec.FpMode) << "\""
        << ",\"features\":" << jsonArray(Spec.Features)
-       << ",\"layout_id\":" << Spec.LayoutId
-       << ",\"header_size\":" << HeaderSize
+       << ",\"layout_id\":" << Spec.LayoutId;
+  if (Spec.HasFixedBlock) {
+    Meta << ",\"kgpu\":{\"block_policy\":\"fixed\",\"block\":["
+         << Spec.FixedBlockX << "," << Spec.FixedBlockY << ","
+         << Spec.FixedBlockZ << "]}";
+  }
+  Meta << ",\"header_size\":" << HeaderSize
        << ",\"entry_size\":" << EntrySize
        << ",\"entry_count\":" << Plan.Entries.size() << ",\"entries\":[";
   bool First = true;
@@ -700,7 +705,10 @@ bool buildPlan(const ModuleSpec &InSpec, LayoutPlan &Plan, std::string &Err) {
           << ",\"kind\":\"" << kindName(E.Kind) << "\"}";
     ++GlobalCursor2;
   }
-  Debug << "]}\n";
+  Debug << "]";
+  if (!Spec.DebugSourceJson.empty())
+    Debug << ",\"source\":" << Spec.DebugSourceJson;
+  Debug << "}\n";
   Plan.DebugJson = Debug.str();
 
   // Lay out debug payload entries last.
@@ -1212,8 +1220,12 @@ bool parseKgmod(ArrayRef<uint8_t> Bytes, ParsedImage &Out, std::string &Err,
       E.TotalWords = VisibleWords + Hidden;
     }
     if (E.Kind == KindDebug) {
-      if (E.Name == ".debug")
+      if (E.Name == ".debug") {
         Out.HasDebug = true;
+        Out.DebugJson.assign(
+            reinterpret_cast<const char *>(Image + E.Offset),
+            static_cast<size_t>(E.Size));
+      }
       if (E.Name == ".kgpu.meta") {
         Out.HasMeta = true;
         Out.MetaJson.assign(reinterpret_cast<const char *>(Image + E.Offset),

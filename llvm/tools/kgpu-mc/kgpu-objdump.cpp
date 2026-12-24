@@ -4,10 +4,13 @@
 #include "KGPURawAssembler.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
+#include <map>
 #include <string>
 #include <vector>
 
@@ -22,6 +25,9 @@ static cl::opt<bool> Disassemble("disassemble", cl::desc("Disassemble code"),
 static cl::opt<bool> ShowControl("show-control",
                                  cl::desc("Show exact control headers"),
                                  cl::init(false));
+static cl::opt<bool> ShowSource("show-source",
+                                cl::desc("Annotate disassembly with source map"),
+                                cl::init(false));
 
 static cl::opt<bool> Json("json", cl::desc("Print canonical metadata JSON"),
                           cl::init(false));
@@ -167,7 +173,56 @@ int main(int argc, char **argv) {
 
   if (SymbolsOnly)
     return 0;
-  if (Disassemble || ShowControl) {
+  struct SourceLoc {
+    std::string File;
+    int64_t Line = 0;
+    int64_t Col = 0;
+    std::string Inline;
+  };
+  std::map<std::string, std::map<int64_t, SourceLoc>> SourceMap;
+  if (ShowSource && !Image.DebugJson.empty()) {
+    auto Parsed = json::parse(Image.DebugJson);
+    if (!Parsed) {
+      errs() << "kgpu-objdump: invalid .debug map: "
+             << toString(Parsed.takeError()) << "\n";
+      return 1;
+    }
+    if (auto *Root = Parsed->getAsObject()) {
+      if (auto *Src = Root->getObject("source")) {
+        if (auto *Entries = Src->getArray("entries")) {
+          for (const json::Value &EV : *Entries) {
+            auto *EO = EV.getAsObject();
+            if (!EO)
+              continue;
+            auto Sym = EO->getString("symbol");
+            auto *Pcs = EO->getArray("pcs");
+            if (!Sym || !Pcs)
+              continue;
+            auto &Dst = SourceMap[Sym->str()];
+            for (const json::Value &PV : *Pcs) {
+              auto *PO = PV.getAsObject();
+              if (!PO)
+                continue;
+              auto Mi = PO->getInteger("mi");
+              auto File = PO->getString("file");
+              auto Line = PO->getInteger("line");
+              auto Col = PO->getInteger("col");
+              auto Inline = PO->getString("inline");
+              if (!Mi || !File || !Line || !Col)
+                continue;
+              SourceLoc L;
+              L.File = File->str();
+              L.Line = *Line;
+              L.Col = *Col;
+              L.Inline = Inline ? Inline->str() : std::string();
+              Dst[*Mi] = std::move(L);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (Disassemble || ShowControl || ShowSource) {
     for (const ParsedEntry &E : Image.Entries) {
       if (E.Kind != KindCode)
         continue;
@@ -179,7 +234,47 @@ int main(int argc, char **argv) {
         errs() << "kgpu-objdump: " << DE << "\n";
         return 1;
       }
-      outs() << "--- disassembly " << E.Name << " ---\n" << Kasm;
+      outs() << "--- disassembly " << E.Name << " ---\n";
+      if (ShowSource) {
+        auto It = SourceMap.find(E.Name);
+        int64_t MI = 0;
+        size_t Pos = 0;
+        while (Pos <= Kasm.size()) {
+          size_t Eol = Kasm.find('\n', Pos);
+          StringRef Line = (Eol == std::string::npos)
+                               ? StringRef(Kasm).drop_front(Pos)
+                               : StringRef(Kasm).slice(Pos, Eol);
+          Pos = (Eol == std::string::npos) ? Kasm.size() + 1 : Eol + 1;
+          StringRef T = Line.trim();
+          bool IsInst = !T.empty() && T[0] != '.' && !T.starts_with("//") &&
+                        !T.starts_with("#") && !T.starts_with(";") &&
+                        !T.ends_with(":");
+          if (!IsInst) {
+            if (!Line.empty())
+              outs() << Line << "\n";
+            continue;
+          }
+          outs() << format_hex_no_prefix(uint64_t(MI) * 8u, 4, false) << "  "
+                 << Line;
+          if (It != SourceMap.end()) {
+            auto PCIt = It->second.find(MI);
+            if (PCIt != It->second.end()) {
+              outs() << " ; source " << PCIt->second.File << ":"
+                     << PCIt->second.Line << ":" << PCIt->second.Col;
+              if (!PCIt->second.Inline.empty())
+                outs() << " inline=" << PCIt->second.Inline;
+            } else {
+              outs() << " ; source unavailable";
+            }
+          } else {
+            outs() << " ; source unavailable";
+          }
+          outs() << "\n";
+          ++MI;
+        }
+        continue;
+      }
+      outs() << Kasm;
       if (!Kasm.empty() && Kasm.back() != '\n')
         outs() << "\n";
     }

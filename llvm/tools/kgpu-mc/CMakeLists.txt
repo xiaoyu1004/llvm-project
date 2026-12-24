@@ -91,6 +91,17 @@ llvm_map_components_to_libnames(KGPU_LINK_LLVM_LIBS
   GlobalISel
   )
 
+add_llvm_tool(kgpu-index
+  kgpu-index.cpp
+  PARTIAL_SOURCES_INTENDED
+  )
+target_link_libraries(kgpu-index PRIVATE
+  LLVMCore
+  LLVMSupport
+  LLVMBitReader
+  LLVMIRReader
+  )
+
 add_llvm_tool(kgpu-link
   kgpu-link.cpp
   KGPURawAssembler.cpp
