@@ -220,6 +220,9 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
   case llvm::Triple::nvptx64:
     return createNVPTXTargetCodeGenInfo(CGM);
 
+  case llvm::Triple::kgpu:
+    return createKGPUTargetCodeGenInfo(CGM);
+
   case llvm::Triple::msp430:
     return createMSP430TargetCodeGenInfo(CGM);
 

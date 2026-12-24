@@ -910,6 +910,21 @@ bool SemaCUDA::CheckCall(SourceLocation Loc, FunctionDecl *Callee) {
   if (!Caller)
     return true;
 
+  if (Callee->getBuiltinID() &&
+      Callee->getName().starts_with("__builtin_kgpu_") &&
+      !getLangOpts().CUDAIsDevice) {
+    Diag(Loc, diag::err_kgpu_builtin_device_only) << Callee->getName();
+    return false;
+  }
+
+  if (getLangOpts().CUDAIsDevice &&
+      getASTContext().getTargetInfo().getTriple().getArch() ==
+          llvm::Triple::kgpu &&
+      Caller->getCanonicalDecl() == Callee->getCanonicalDecl()) {
+    Diag(Loc, diag::err_kgpu_device_recursion) << Callee;
+    return false;
+  }
+
   // If the caller is known-emitted, mark the callee as known-emitted.
   // Otherwise, mark the call in our call graph so we can traverse it later.
   bool CallerKnownEmitted = SemaRef.getEmissionStatus(Caller) ==
@@ -1084,7 +1099,60 @@ void SemaCUDA::inheritTargetAttrs(FunctionDecl *FD,
   copyAttrIfPresent<CUDADeviceAttr>(SemaRef, FD, TemplateFD);
 }
 
+bool SemaCUDA::checkKernelSignature(FunctionDecl *FD) {
+  if (!FD->hasAttr<CUDAGlobalAttr>())
+    return false;
+  if (getASTContext().getTargetInfo().getTriple().getArch() !=
+      llvm::Triple::kgpu)
+    return false;
+
+  bool HasError = false;
+  if (!FD->getReturnType()->isVoidType()) {
+    Diag(FD->getLocation(), diag::err_kgpu_kernel_return_nonvoid) << FD;
+    HasError = true;
+  }
+  if (FD->getStorageClass() == SC_Static ||
+      FD->getFormalLinkage() == Linkage::Internal) {
+    Diag(FD->getLocation(), diag::err_kgpu_kernel_static) << FD;
+    HasError = true;
+  }
+
+  for (unsigned I = 0; I != FD->param_size(); ++I) {
+    ParmVarDecl *P = FD->getParamDecl(I);
+    QualType T = P->getType();
+    bool Valid = false;
+    if (T->isPointerType()) {
+      QualType Pointee = T->castAs<PointerType>()->getPointeeType();
+      if (!Pointee->isPointerType() && !Pointee->isArrayType() &&
+          !Pointee->isFunctionType()) {
+        LangAS AS = Pointee.getAddressSpace();
+        Valid = AS == LangAS::Default || AS == LangAS::cuda_device ||
+                AS == LangAS::opencl_global;
+      }
+    } else if (T->isScalarType() && !T->isAnyComplexType() &&
+               !T->isNullPtrType()) {
+      ASTContext &Ctx = getASTContext();
+      Valid = Ctx.getTypeSize(T) == 32 &&
+              (T->isIntegerType() || T->isRealFloatingType());
+    }
+    if (!Valid) {
+      Diag(P->getLocation(), diag::err_kgpu_kernel_invalid_param)
+          << (I + 1) << T;
+      HasError = true;
+    }
+  }
+
+  if (HasError)
+    FD->setInvalidDecl();
+  return HasError;
+}
+
 std::string SemaCUDA::getConfigureFuncName() const {
+  if (getLangOpts().KGPUCUDA ||
+      getASTContext().getTargetInfo().getTriple().getArch() ==
+          llvm::Triple::kgpu)
+    return "__kgpuPushCallConfiguration";
+
   if (getLangOpts().OffloadViaLLVM)
     return "__llvmPushCallConfiguration";
 

@@ -16,8 +16,9 @@
 using namespace llvm;
 
 static std::string computeKGPUDataLayout() {
-  // K-ISA: little-endian, 32-bit pointers.
-  return "e-m:e-p:32:32-i64:64-n32-S64";
+  // K-ISA: little-endian ILP32 with explicit address spaces.
+  return "e-p:32:32-p1:32:32-p3:32:32-p4:32:32-p5:32:32-i64:64-"
+         "v64:64-v128:128-n32-S64";
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {

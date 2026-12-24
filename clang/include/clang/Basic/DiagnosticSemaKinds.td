@@ -12908,4 +12908,21 @@ def err_acc_update_as_body
 // AMDGCN builtins diagnostics
 def err_amdgcn_global_load_lds_size_invalid_value : Error<"invalid size value">;
 def note_amdgcn_global_load_lds_size_valid_value : Note<"size must be %select{1, 2, or 4|1, 2, 4, 12 or 16}0">;
+
+// KGPU diagnostics
+def err_kgpu_inline_asm_unsupported : Error<
+  "inline assembly is not supported on the KGPU target">;
+def err_kgpu_device_recursion : Error<
+  "recursion is not supported in KGPU device code: function %0 calls itself">;
+def err_kgpu_builtin_device_only : Error<
+  "KGPU builtin '%0' is only available in device code">;
+def err_kgpu_kernel_return_nonvoid : Error<
+  "KGPU kernel %0 must return 'void'">;
+def err_kgpu_kernel_static : Error<
+  "KGPU kernel %0 must have external linkage">;
+def err_kgpu_kernel_variadic : Error<
+  "KGPU kernel %0 must not be variadic">;
+def err_kgpu_kernel_invalid_param : Error<
+  "unsupported KGPU kernel parameter %ordinal0 of type %1: KGPU entry points "
+  "only support 32-bit scalar parameters and single-level global pointers">;
 } // end of sema component.

@@ -266,6 +266,9 @@ public:
   /// Check whether NewFD is a valid overload for CUDA. Emits
   /// diagnostics and invalidates NewFD if not.
   void checkTargetOverload(FunctionDecl *NewFD, const LookupResult &Previous);
+  /// Check a __global__ function against KGPU entry point restrictions.
+  /// Emits diagnostics and invalidates FD on failure.
+  bool checkKernelSignature(FunctionDecl *FD);
   /// Copies target attributes from the template TD to the function FD.
   void inheritTargetAttrs(FunctionDecl *FD, const FunctionTemplateDecl &TD);
 

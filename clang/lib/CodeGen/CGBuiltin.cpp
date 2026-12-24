@@ -50,6 +50,7 @@
 #include "llvm/IR/IntrinsicsBPF.h"
 #include "llvm/IR/IntrinsicsDirectX.h"
 #include "llvm/IR/IntrinsicsHexagon.h"
+#include "llvm/IR/IntrinsicsKGPU.h"
 #include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/IntrinsicsPowerPC.h"
 #include "llvm/IR/IntrinsicsR600.h"
@@ -6630,6 +6631,8 @@ static Value *EmitTargetArchBuiltinExpr(CodeGenFunction *CGF,
   case llvm::Triple::nvptx:
   case llvm::Triple::nvptx64:
     return CGF->EmitNVPTXBuiltinExpr(BuiltinID, E);
+  case llvm::Triple::kgpu:
+    return CGF->EmitKGPUBuiltinExpr(BuiltinID, E);
   case llvm::Triple::wasm32:
   case llvm::Triple::wasm64:
     return CGF->EmitWebAssemblyBuiltinExpr(BuiltinID, E);
@@ -21472,6 +21475,52 @@ static Value *MakeHalfType(unsigned IntrinsicID, unsigned BuiltinID,
   return CGF.Builder.CreateCall(F, Args);
 }
 } // namespace
+
+Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
+                                            const CallExpr *E) {
+  llvm::Intrinsic::ID ID;
+  switch (BuiltinID) {
+  case KGPU::BI__builtin_kgpu_read_tid_x:
+    ID = llvm::Intrinsic::kgpu_read_tid_x;
+    break;
+  case KGPU::BI__builtin_kgpu_read_tid_y:
+    ID = llvm::Intrinsic::kgpu_read_tid_y;
+    break;
+  case KGPU::BI__builtin_kgpu_read_tid_z:
+    ID = llvm::Intrinsic::kgpu_read_tid_z;
+    break;
+  case KGPU::BI__builtin_kgpu_read_ctaid_x:
+    ID = llvm::Intrinsic::kgpu_read_ctaid_x;
+    break;
+  case KGPU::BI__builtin_kgpu_read_ctaid_y:
+    ID = llvm::Intrinsic::kgpu_read_ctaid_y;
+    break;
+  case KGPU::BI__builtin_kgpu_read_ctaid_z:
+    ID = llvm::Intrinsic::kgpu_read_ctaid_z;
+    break;
+  case KGPU::BI__builtin_kgpu_read_ntid_x:
+    ID = llvm::Intrinsic::kgpu_read_ntid_x;
+    break;
+  case KGPU::BI__builtin_kgpu_read_ntid_y:
+    ID = llvm::Intrinsic::kgpu_read_ntid_y;
+    break;
+  case KGPU::BI__builtin_kgpu_read_ntid_z:
+    ID = llvm::Intrinsic::kgpu_read_ntid_z;
+    break;
+  case KGPU::BI__builtin_kgpu_read_nctaid_x:
+    ID = llvm::Intrinsic::kgpu_read_nctaid_x;
+    break;
+  case KGPU::BI__builtin_kgpu_read_nctaid_y:
+    ID = llvm::Intrinsic::kgpu_read_nctaid_y;
+    break;
+  case KGPU::BI__builtin_kgpu_read_nctaid_z:
+    ID = llvm::Intrinsic::kgpu_read_nctaid_z;
+    break;
+  default:
+    return nullptr;
+  }
+  return Builder.CreateCall(CGM.getIntrinsic(ID), std::nullopt, "kgpu.read");
+}
 
 Value *CodeGenFunction::EmitNVPTXBuiltinExpr(unsigned BuiltinID,
                                              const CallExpr *E) {

@@ -1,0 +1,22 @@
+//===-- IntrinsicsKGPU.td - KGPU IR intrinsics ----------------*- TableGen -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+let TargetPrefix = "kgpu" in {
+  def int_kgpu_read_tid_x : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.tid.x">;
+  def int_kgpu_read_tid_y : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.tid.y">;
+  def int_kgpu_read_tid_z : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.tid.z">;
+  def int_kgpu_read_ctaid_x : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.ctaid.x">;
+  def int_kgpu_read_ctaid_y : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.ctaid.y">;
+  def int_kgpu_read_ctaid_z : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.ctaid.z">;
+  def int_kgpu_read_ntid_x : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.ntid.x">;
+  def int_kgpu_read_ntid_y : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.ntid.y">;
+  def int_kgpu_read_ntid_z : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.ntid.z">;
+  def int_kgpu_read_nctaid_x : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.nctaid.x">;
+  def int_kgpu_read_nctaid_y : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.nctaid.y">;
+  def int_kgpu_read_nctaid_z : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.nctaid.z">;
+}

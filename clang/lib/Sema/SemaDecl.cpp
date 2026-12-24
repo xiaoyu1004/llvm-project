@@ -10873,6 +10873,10 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
           !D.isFunctionDefinition())) {
       Diag(NewFD->getLocation(), diag::err_variadic_device_fn);
     }
+
+    if (!NewFD->isInvalidDecl() &&
+        NewFD == NewFD->getCanonicalDecl())
+      CUDA().checkKernelSignature(NewFD);
   }
 
   MarkUnusedFileScopedDecl(NewFD);

@@ -8378,6 +8378,11 @@ let Visibility = [CC1Option] in {
 def fcuda_is_device : Flag<["-"], "fcuda-is-device">,
   HelpText<"Generate code for CUDA device">,
   MarshallingInfoFlag<LangOpts<"CUDAIsDevice">>;
+def fkgpu_cuda : Flag<["-"], "fkgpu-cuda">,
+  HelpText<"Enable KGPU CUDA mode">,
+  MarshallingInfoFlag<LangOpts<"KGPUCUDA">>;
+def fkgpu_fp_mode_EQ : Joined<["-"], "fkgpu-fp-mode=">,
+  HelpText<"Select KGPU floating-point mode (native or strict)">;
 def fcuda_include_gpubinary : Separate<["-"], "fcuda-include-gpubinary">,
   HelpText<"Incorporate CUDA device-side binary into host object file.">,
   MarshallingInfoString<CodeGenOpts<"CudaGpuBinaryFileName">>;

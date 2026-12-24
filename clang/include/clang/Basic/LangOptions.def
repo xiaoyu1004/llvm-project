@@ -288,6 +288,8 @@ LANGOPT(HLSLStrictAvailability, 1, 0,
         "Strict availability diagnostic mode for HLSL built-in functions.")
 
 LANGOPT(CUDAIsDevice      , 1, 0, "compiling for CUDA device")
+LANGOPT(KGPUCUDA          , 1, 0, "KGPU CUDA mode")
+LANGOPT(KGPUStrictFP      , 1, 0, "KGPU strict floating-point mode")
 LANGOPT(CUDAAllowVariadicFunctions, 1, 0, "allowing variadic functions in CUDA device code")
 LANGOPT(CUDAHostDeviceConstexpr, 1, 1, "treating unattributed constexpr functions as __host__ __device__")
 LANGOPT(GPUDeviceApproxTranscendentals, 1, 0, "using approximate transcendental functions")

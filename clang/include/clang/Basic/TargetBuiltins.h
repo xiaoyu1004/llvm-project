@@ -109,6 +109,16 @@ namespace clang {
   };
   }
 
+  /// KGPU builtins
+  namespace KGPU {
+  enum {
+    LastTIBuiltin = clang::Builtin::FirstTSBuiltin - 1,
+#define BUILTIN(ID, TYPE, ATTRS) BI##ID,
+#include "clang/Basic/BuiltinsKGPU.inc"
+    LastTSBuiltin
+  };
+  }
+
   /// AMDGPU builtins
   namespace AMDGPU {
   enum {

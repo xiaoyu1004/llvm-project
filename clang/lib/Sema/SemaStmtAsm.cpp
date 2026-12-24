@@ -240,6 +240,10 @@ StmtResult Sema::ActOnGCCAsmStmt(SourceLocation AsmLoc, bool IsSimple,
                                  Expr *asmString, MultiExprArg clobbers,
                                  unsigned NumLabels,
                                  SourceLocation RParenLoc) {
+  if (Context.getTargetInfo().getTriple().getArch() == llvm::Triple::kgpu) {
+    Diag(AsmLoc, diag::err_kgpu_inline_asm_unsupported);
+    return StmtError();
+  }
   unsigned NumClobbers = clobbers.size();
   StringLiteral **Constraints =
     reinterpret_cast<StringLiteral**>(constraints.data());
@@ -935,6 +939,10 @@ StmtResult Sema::ActOnMSAsmStmt(SourceLocation AsmLoc, SourceLocation LBraceLoc,
                                 ArrayRef<StringRef> Clobbers,
                                 ArrayRef<Expr*> Exprs,
                                 SourceLocation EndLoc) {
+  if (Context.getTargetInfo().getTriple().getArch() == llvm::Triple::kgpu) {
+    Diag(AsmLoc, diag::err_kgpu_inline_asm_unsupported);
+    return StmtError();
+  }
   bool IsSimple = (NumOutputs != 0 || NumInputs != 0);
   setFunctionHasBranchProtectedScope();
 
