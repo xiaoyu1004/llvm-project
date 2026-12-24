@@ -63,6 +63,7 @@ add_clang_library(clangCodeGen
   CGBuiltin.cpp
   CGCUDANV.cpp
   CGCUDARuntime.cpp
+  CGCUDAKGPU.cpp
   CGCXX.cpp
   CGCXXABI.cpp
   CGCall.cpp

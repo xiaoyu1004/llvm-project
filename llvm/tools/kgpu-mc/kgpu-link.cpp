@@ -32,6 +32,7 @@
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
@@ -55,6 +56,10 @@ extern "C" void LLVMInitializeKGPUTargetMC();
 extern "C" void LLVMInitializeKGPUAsmPrinter();
 extern "C" void LLVMInitializeKGPUAsmParser();
 extern "C" void LLVMInitializeKGPUDisassembler();
+extern "C" void LLVMInitializeX86TargetInfo();
+extern "C" void LLVMInitializeX86Target();
+extern "C" void LLVMInitializeX86TargetMC();
+extern "C" void LLVMInitializeX86AsmPrinter();
 
 static cl::list<std::string> InputFiles(cl::Positional, cl::desc("<inputs>"),
                                         cl::ZeroOrMore);
@@ -84,6 +89,10 @@ static cl::opt<std::string> EmitRawDir("emit-raw-dir",
 static cl::opt<std::string> EmitMeta("emit-meta",
                                      cl::desc("Emit canonical metadata JSON"),
                                      cl::value_desc("file"), cl::init(""));
+static cl::opt<std::string> EmitHostObj(
+    "emit-host-obj",
+    cl::desc("Emit host x86-64 registration object embedding the kgmod"),
+    cl::value_desc("file"), cl::init(""));
 static cl::opt<bool> Verbose("verbose", cl::desc("Verbose diagnostics"),
                              cl::init(false));
 
@@ -861,7 +870,14 @@ static bool runDevicePipeline(Module &M, TargetMachine &TM, std::string &Err) {
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   ModulePassManager MPM;
   addKGPUDevicePipeline(MPM, /*EnableOpt=*/true);
+  if (GLinkErrors)
+    GLinkErrors->clear();
   MPM.run(M, MAM);
+  if (GLinkErrors && !GLinkErrors->empty()) {
+    Err = GLinkErrors->front();
+    GLinkErrors->clear();
+    return false;
+  }
   if (verifyModule(M, &errs())) {
     Err = "device IR verification failed after optimization";
     return false;
@@ -957,6 +973,153 @@ static bool getEntryArgs(Module &M, Function &F, MDNode *KernelNode,
   return true;
 }
 
+
+static bool emitHostRegistrationObject(StringRef Path,
+                                       ArrayRef<uint8_t> Image,
+                                       ArrayRef<std::string> EntryNames,
+                                       uint32_t LayoutId, std::string &Err) {
+  std::string HErr;
+  const Target *X86 = TargetRegistry::lookupTarget("x86_64-unknown-linux-gnu",
+                                                   HErr);
+  if (!X86) {
+    Err = "host target lookup failed: " + HErr;
+    return false;
+  }
+  TargetOptions HOpts;
+  HOpts.UseInitArray = true;
+  std::unique_ptr<TargetMachine> HTM(X86->createTargetMachine(
+      "x86_64-unknown-linux-gnu", "x86-64", "", HOpts, Reloc::PIC_,
+      CodeModel::Small, CodeGenOptLevel::Default, false));
+  if (!HTM) {
+    Err = "cannot create host x86-64 target machine";
+    return false;
+  }
+  std::string Digest;
+  if (!sha256Hex(Image, Digest))
+    return false;
+  std::string Id = Digest.substr(0, 16);
+
+  LLVMContext HCtx;
+  auto HM = std::make_unique<Module>("kgpu_registration_" + Id, HCtx);
+  HM->setTargetTriple("x86_64-unknown-linux-gnu");
+  HM->setDataLayout(HTM->createDataLayout());
+
+  Type *I8Ty = Type::getInt8Ty(HCtx);
+  Type *I32Ty = Type::getInt32Ty(HCtx);
+  Type *I64Ty = Type::getInt64Ty(HCtx);
+  PointerType *PtrTy = PointerType::getUnqual(HCtx);
+  Type *VoidTy = Type::getVoidTy(HCtx);
+  StructType *EntryKeyTy = StructType::create(
+      HCtx, {PtrTy, I64Ty, PtrTy, I32Ty, I32Ty, I32Ty, I32Ty},
+      "kgpu.entry_key");
+
+  ArrayType *ImageTy = ArrayType::get(I8Ty, Image.size());
+  Constant *ImageInit = ConstantDataArray::get(HCtx, Image);
+  std::string ImageName = "__kgpu_module_image_" + Id;
+  auto *ImageGV = new GlobalVariable(
+      *HM, ImageTy, true, GlobalValue::InternalLinkage, ImageInit, ImageName);
+  ImageGV->setAlignment(Align(64));
+  ImageGV->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+
+  std::string HandleName = "__kgpu_module_handle_" + Id;
+  auto *HandleGV = new GlobalVariable(
+      *HM, I64Ty, false, GlobalValue::InternalLinkage,
+      ConstantInt::get(I64Ty, 0), HandleName);
+  HandleGV->setAlignment(Align(8));
+
+  for (size_t I = 0; I < EntryNames.size(); ++I) {
+    const std::string &Sym = EntryNames[I];
+    Constant *SymInit = ConstantDataArray::getString(HCtx, Sym, true);
+    ArrayType *SymTy = ArrayType::get(I8Ty, Sym.size() + 1);
+    std::string SymName = "__kgpu_entry_symbol_" + Id + "_" +
+                          std::to_string(I);
+    auto *SymGV = new GlobalVariable(
+        *HM, SymTy, true, GlobalValue::InternalLinkage, SymInit, SymName);
+    SymGV->setAlignment(Align(1));
+
+    Constant *KeyInit = ConstantStruct::get(
+        EntryKeyTy,
+        {ImageGV, ConstantInt::get(I64Ty, Image.size()), SymGV,
+         ConstantInt::get(I32Ty, Sym.size()),
+         ConstantInt::get(I32Ty, LayoutId),
+         ConstantInt::get(I32Ty, (1u << 16) | 0u),
+         ConstantInt::get(I32Ty, 0)});
+    std::string KeyName = "__kgpu_entry_key_" + Sym;
+    auto *KeyGV = new GlobalVariable(
+        *HM, EntryKeyTy, true, GlobalValue::ExternalLinkage, KeyInit, KeyName);
+    KeyGV->setVisibility(GlobalValue::HiddenVisibility);
+    KeyGV->setAlignment(Align(8));
+  }
+
+  FunctionType *RegFTy =
+      FunctionType::get(I32Ty, {PtrTy, I64Ty, PtrTy}, false);
+  FunctionCallee RegFn =
+      HM->getOrInsertFunction("__kgpuRegisterImage", RegFTy);
+  FunctionCallee UnregFn = HM->getOrInsertFunction(
+      "__kgpuUnregisterImage", FunctionType::get(I32Ty, {I64Ty}, false));
+
+  Function *Ctor = Function::Create(
+      FunctionType::get(VoidTy, false), GlobalValue::InternalLinkage,
+      "__kgpu_module_ctor_" + Id, HM.get());
+  {
+    BasicBlock *BB = BasicBlock::Create(HCtx, "entry", Ctor);
+    IRBuilder<> B(BB);
+    CallInst *Call = B.CreateCall(
+        RegFn, {ImageGV, ConstantInt::get(I64Ty, Image.size()), HandleGV});
+    Call->setCallingConv(CallingConv::C);
+    B.CreateRetVoid();
+  }
+  Function *Dtor = Function::Create(
+      FunctionType::get(VoidTy, {PtrTy}, false),
+      GlobalValue::InternalLinkage, "__kgpu_module_dtor_" + Id, HM.get());
+  {
+    BasicBlock *BB = BasicBlock::Create(HCtx, "entry", Dtor);
+    IRBuilder<> B(BB);
+    Value *H = B.CreateLoad(I64Ty, HandleGV);
+    CallInst *Call = B.CreateCall(UnregFn, {H});
+    Call->setCallingConv(CallingConv::C);
+    B.CreateRetVoid();
+  }
+
+  auto *DsoHandle = new GlobalVariable(
+      *HM, I8Ty, false, GlobalValue::ExternalLinkage, nullptr, "__dso_handle");
+  DsoHandle->setVisibility(GlobalValue::HiddenVisibility);
+  FunctionCallee AtexitFn = HM->getOrInsertFunction(
+      "__cxa_atexit", FunctionType::get(I32Ty, {PtrTy, PtrTy, PtrTy}, false));
+  {
+    BasicBlock &BB = Ctor->getEntryBlock();
+    Instruction *Ret = BB.getTerminator();
+    IRBuilder<> B(Ret);
+    CallInst *Call = B.CreateCall(
+        AtexitFn, {Dtor, ConstantPointerNull::get(PtrTy), DsoHandle});
+    Call->setCallingConv(CallingConv::C);
+  }
+
+  StructType *GuardST = StructType::create(
+      HCtx, {I32Ty, PtrTy, PtrTy}, "llvm.global_ctors.entry");
+  Constant *GuardEntry = ConstantStruct::get(
+      GuardST, {ConstantInt::get(I32Ty, 65535), Ctor,
+                ConstantPointerNull::get(PtrTy)});
+  ArrayType *GuardAT = ArrayType::get(GuardST, 1);
+  auto *GuardGV = new GlobalVariable(
+      *HM, GuardAT, false, GlobalValue::AppendingLinkage,
+      ConstantArray::get(GuardAT, {GuardEntry}), "llvm.global_ctors");
+  GuardGV->setSection("");
+
+  SmallVector<char, 0> Obj;
+  raw_svector_ostream OS(Obj);
+  legacy::PassManager PM;
+  if (HTM->addPassesToEmitFile(PM, OS, nullptr, CodeGenFileType::ObjectFile)) {
+    Err = "host object emission is not supported";
+    return false;
+  }
+  PM.run(*HM);
+  return writeFile(Path.str(), ArrayRef<uint8_t>(
+                                  reinterpret_cast<const uint8_t *>(Obj.data()),
+                                  Obj.size()),
+                   Err);
+}
+
 int main(int argc, char **argv) {
   InitLLVM X(argc, argv);
   cl::ParseCommandLineOptions(
@@ -967,6 +1130,10 @@ int main(int argc, char **argv) {
   LLVMInitializeKGPUAsmPrinter();
   LLVMInitializeKGPUAsmParser();
   LLVMInitializeKGPUDisassembler();
+  LLVMInitializeX86TargetInfo();
+  LLVMInitializeX86Target();
+  LLVMInitializeX86TargetMC();
+  LLVMInitializeX86AsmPrinter();
 
   if (InputFiles.empty()) {
     errs() << "kgpu-link: no input files\n";
@@ -1532,6 +1699,16 @@ int main(int argc, char **argv) {
   if (!verifyKgmod(Out, Checked, Err)) {
     errs() << "kgpu-link: internal verification failed: " << Err << "\n";
     return 1;
+  }
+  if (!EmitHostObj.empty()) {
+    std::vector<std::string> EntryNames;
+    for (const EntrySpec &E : Spec.Entries)
+      EntryNames.push_back(E.Name);
+    if (!emitHostRegistrationObject(EmitHostObj, Out, EntryNames,
+                                    LayoutIdOpt, Err)) {
+      errs() << "kgpu-link: " << Err << "\n";
+      return 1;
+    }
   }
   return 0;
 }

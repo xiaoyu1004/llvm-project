@@ -913,8 +913,12 @@ bool SemaCUDA::CheckCall(SourceLocation Loc, FunctionDecl *Callee) {
   if (Callee->getBuiltinID() &&
       Callee->getName().starts_with("__builtin_kgpu_") &&
       !getLangOpts().CUDAIsDevice) {
-    Diag(Loc, diag::err_kgpu_builtin_device_only) << Callee->getName();
-    return false;
+    CUDAFunctionTarget CallerTarget = CurrentTarget();
+    if (CallerTarget != CUDAFunctionTarget::Device &&
+        CallerTarget != CUDAFunctionTarget::Global) {
+      Diag(Loc, diag::err_kgpu_builtin_device_only) << Callee->getName();
+      return false;
+    }
   }
 
   if (getLangOpts().CUDAIsDevice &&

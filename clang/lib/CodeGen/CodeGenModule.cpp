@@ -503,7 +503,11 @@ void CodeGenModule::createOpenMPRuntime() {
 }
 
 void CodeGenModule::createCUDARuntime() {
-  CUDARuntime.reset(CreateNVCUDARuntime(*this));
+  if (getLangOpts().KGPUCUDA ||
+      getTarget().getTriple().getArch() == llvm::Triple::kgpu)
+    CUDARuntime.reset(CreateKGPUCUDARuntime(*this));
+  else
+    CUDARuntime.reset(CreateNVCUDARuntime(*this));
 }
 
 void CodeGenModule::createHLSLRuntime() {

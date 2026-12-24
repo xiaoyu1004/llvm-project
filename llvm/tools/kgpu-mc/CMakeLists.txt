@@ -104,4 +104,8 @@ target_link_libraries(kgpu-link PRIVATE
   LLVMKGPUDisassembler
   LLVMKGPUInfo
   ${KGPU_LINK_LLVM_LIBS}
+  LLVMX86CodeGen
+  LLVMX86Desc
+  LLVMX86Info
+  LLVMX86AsmParser
   )

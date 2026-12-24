@@ -118,6 +118,7 @@ public:
 
 /// Creates an instance of a CUDA runtime class.
 CGCUDARuntime *CreateNVCUDARuntime(CodeGenModule &CGM);
+CGCUDARuntime *CreateKGPUCUDARuntime(CodeGenModule &CGM);
 
 }
 }
