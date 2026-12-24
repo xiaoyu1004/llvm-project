@@ -78,6 +78,7 @@ private:
   Register GuardReg = 0;
   int64_t GuardInv = 0;
   bool ForceNoDefer = false;
+  bool StrictFP = false;
 
   [[noreturn]] void fail(const Twine &Msg) const;
   bool isGuarded() const;
@@ -141,6 +142,27 @@ private:
                        bool Unsigned, const PredRef &Ps, unsigned Comb);
   PredRef emitSetpImm(Register A, int64_t Imm, unsigned Cmp, bool Unsigned);
   PredRef combinePreds(const PredRef &A, const PredRef &B, unsigned Comb);
+  void requireNativeFP(const char *What) const;
+  Register emitLOP3Reg(Register A, Register B, Register C, unsigned Lut);
+  Register emitFPAndMask(Register A, uint32_t Mask);
+  Register emitFPXorMask(Register A, uint32_t Mask);
+  Register emitFAddReg(Register A, Register B, bool NegB);
+  Register emitFMulReg(Register A, Register B);
+  Register emitFFmaReg(Register A, Register B, Register C, unsigned Sub = 0);
+  Register emitFMnmxReg(Register A, Register B, bool IsMax);
+  Register emitMUFUReg(Register A, unsigned Op);
+  Register emitF2IReg(Register A, bool IsUnsigned, bool IsRTZ);
+  Register emitI2FReg(Register A, bool IsUnsigned);
+  Register emitF2BF16Reg(Register A);
+  Register emitBF16ToF32Reg(Register A, bool High);
+  Register emitSqrtFReg(Register A);
+  Register emitFDivReg(Register A, Register B);
+  PredRef emitFPCompareReg(Register A, Register B, unsigned Cmp);
+  PredRef emitFPCompareImm(Register A, uint16_t High16, unsigned Cmp);
+  PredRef emitFCmp(Value *LHS, Value *RHS, CmpInst::Predicate P);
+  PredRef emitFPClass(Value *X, unsigned Mask);
+  Register emitLOPIReg(Register A, uint32_t Mask, unsigned Sub);
+  Register emitShfImm(Register A, unsigned Amt, unsigned Kind);
   Register emitSel(Register A, Register B, bool BUR, const PredRef &P,
                    unsigned Comb = 0);
   ValueRef emitAdd32(ValueRef A, ValueRef B);

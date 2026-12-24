@@ -447,6 +447,12 @@ KGPUISel::PredRef KGPUISel::getPred(const Value *V) {
     Preds[Cmp] = P;
     return P;
   }
+  if (auto *Cmp = dyn_cast<FCmpInst>(V)) {
+    PredRef P = emitFCmp(Cmp->getOperand(0), Cmp->getOperand(1),
+                         Cmp->getPredicate());
+    Preds[Cmp] = P;
+    return P;
+  }
   if (auto *BO = dyn_cast<BinaryOperator>(V)) {
     if (BO->getType()->isIntegerTy(1)) {
       PredRef A = getPred(BO->getOperand(0));
@@ -1185,6 +1191,160 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     Values[CI] = ValueRef{D, false, Register(), false, 32};
     return;
   }
+  if (Name == "llvm.fma.f32") {
+    requireNativeFP("llvm.fma.f32");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Register B = asGPRVal(getVal32(CI->getArgOperand(1), false));
+    Register C = asGPRVal(getVal32(CI->getArgOperand(2), false));
+    Values[CI] = ValueRef{emitFFmaReg(A, B, C), false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.minnum.f32" || Name == "llvm.maxnum.f32" ||
+      Name == "llvm.minimum.f32" || Name == "llvm.maximum.f32") {
+    requireNativeFP("floating-point min/max");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Register B = asGPRVal(getVal32(CI->getArgOperand(1), false));
+    bool IsMax = Name.contains("max");
+    Register D = emitFMnmxReg(A, B, IsMax);
+    if (Name.starts_with("llvm.minimum") ||
+        Name.starts_with("llvm.maximum")) {
+      PredRef PN = emitFPCompareReg(A, B, 7 /*NAN*/);
+      Register QNaN = materializeConst(0x7fc00000u);
+      D = emitSel(QNaN, D, false, PN);
+    }
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.fabs.f32") {
+    requireNativeFP("llvm.fabs.f32");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Values[CI] = ValueRef{emitFPAndMask(A, 0x7fffffffu), false, Register(),
+                          false, 32};
+    return;
+  }
+  if (Name == "llvm.copysign.f32") {
+    requireNativeFP("llvm.copysign.f32");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Register B = asGPRVal(getVal32(CI->getArgOperand(1), false));
+    Register AbsA = emitFPAndMask(A, 0x7fffffffu);
+    Register SgnB = emitFPAndMask(B, 0x80000000u);
+    Values[CI] = ValueRef{emitLOP3Reg(AbsA, SgnB, KGPU::RZ, 0xfc), false,
+                          Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.sqrt.f32") {
+    requireNativeFP("llvm.sqrt.f32");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Values[CI] = ValueRef{emitSqrtFReg(A), false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.is.fpclass.f32") {
+    auto *MaskC = dyn_cast<ConstantInt>(CI->getArgOperand(1));
+    if (!MaskC)
+      fail("llvm.is.fpclass mask must be constant in kernel '" +
+           MF->getFunction().getName() + "'");
+    PredRef P = emitFPClass(CI->getArgOperand(0),
+                            static_cast<unsigned>(MaskC->getZExtValue()));
+    Preds[CI] = P;
+    Register G = predicateToGPR(P);
+    Values[CI] = ValueRef{G, false, Register(), false, 1};
+    return;
+  }
+  if (Name == "llvm.kgpu.mufu.f32") {
+    requireNativeFP("llvm.kgpu.mufu.f32");
+    auto *OpC = dyn_cast<ConstantInt>(CI->getArgOperand(1));
+    if (!OpC)
+      fail("mufu operation must be constant in kernel '" +
+           MF->getFunction().getName() + "'");
+    uint32_t Op = static_cast<uint32_t>(OpC->getZExtValue());
+    if (Op > 6)
+      fail("unsupported mufu operation in kernel '" +
+           MF->getFunction().getName() + "'");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Values[CI] = ValueRef{emitMUFUReg(A, Op), false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.f2i.f32") {
+    requireNativeFP("llvm.kgpu.f2i.f32");
+    auto *UC = dyn_cast<ConstantInt>(CI->getArgOperand(1));
+    auto *RC = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+    if (!UC || !RC)
+      fail("f2i mode must be constant in kernel '" +
+           MF->getFunction().getName() + "'");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Register D = emitF2IReg(A, !UC->isZero(), !RC->isZero());
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.i2f.i32") {
+    requireNativeFP("llvm.kgpu.i2f.i32");
+    auto *UC = dyn_cast<ConstantInt>(CI->getArgOperand(1));
+    if (!UC)
+      fail("i2f mode must be constant in kernel '" +
+           MF->getFunction().getName() + "'");
+    ValueRef X = getVal32(CI->getArgOperand(0), !UC->isZero());
+    Register A = asGPRVal(X);
+    Register D = emitI2FReg(A, !UC->isZero());
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.f2bf16.f32") {
+    requireNativeFP("llvm.kgpu.f2bf16.f32");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Values[CI] = ValueRef{emitF2BF16Reg(A), false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.f2bf16x2.f32") {
+    requireNativeFP("llvm.kgpu.f2bf16x2.f32");
+    Register Lo = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Register Hi = asGPRVal(getVal32(CI->getArgOperand(1), false));
+    Register D = newGPR();
+    MachineInstrBuilder MIB = startMI(KGPU::FP_F2BF2);
+    MIB.addReg(D, RegState::Define);
+    MIB.addReg(Lo);
+    MIB.addReg(Hi);
+    addGuard(MIB);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.kgpu.bf16.to.f32") {
+    requireNativeFP("llvm.kgpu.bf16.to.f32");
+    auto *HC = dyn_cast<ConstantInt>(CI->getArgOperand(1));
+    if (!HC)
+      fail("bf16 extraction mode must be constant in kernel '" +
+           MF->getFunction().getName() + "'");
+    ValueRef X = getVal32(CI->getArgOperand(0), false);
+    Register A = asGPRVal(X);
+    Register D = emitBF16ToF32Reg(A, !HC->isZero());
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.fptosi.sat.i32.f32" ||
+      Name == "llvm.fptoui.sat.i32.f32") {
+    requireNativeFP("saturating FP-to-integer conversion");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    bool IsUnsigned = Name.contains("fptoui");
+    Register D = emitF2IReg(A, IsUnsigned, /*IsRTZ=*/true);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (Name == "llvm.lrint.i32.f32" || Name == "llvm.llrint.i32.f32") {
+    requireNativeFP("llrint conversion");
+    Register A = asGPRVal(getVal32(CI->getArgOperand(0), false));
+    Register D = emitF2IReg(A, /*IsUnsigned=*/false, /*IsRTZ=*/false);
+    if (CI->getType()->isIntegerTy(64)) {
+      Register Hi = emitShfImm(D, 31, 2 /*SHR_S32*/);
+      Values[CI] = ValueRef{D, false, Hi, true, 64};
+    } else {
+      Values[CI] = ValueRef{D, false, Register(), false, 32};
+    }
+    return;
+  }
+  if (Name == "llvm.sin.f32" || Name == "llvm.cos.f32")
+    fail("standard " + Name +
+         " intrinsic must be lowered by the KGPU math header (use sinf/cosf); "
+         "hardware MUFU.SIN/COS is exposed only through __sinf/__cosf in "
+         "kernel '" + MF->getFunction().getName() + "'");
   if (Name.starts_with("llvm.kgpu.read."))
     fail("unsupported KGPU read intrinsic '" + Name + "' in C05 (kernel '" +
          MF->getFunction().getName() + "')");
@@ -1659,8 +1819,12 @@ void KGPUISel::selectLoad(LoadInst *LI) {
                           Words.size() == 2, N * 32};
     return;
   }
+  if (Ty->isDoubleTy())
+    fail("FP64 (double) memory accesses are not supported in kernel '" +
+         MF->getFunction().getName() + "'");
   if (!(Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) ||
-        Ty->isIntegerTy(64) || Ty->isFloatTy() || Ty->isPointerTy()))
+        Ty->isIntegerTy(64) || Ty->isFloatTy() || Ty->isBFloatTy() ||
+        Ty->isPointerTy()))
     fail("unsupported load width/type in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   unsigned AS = LI->getPointerAddressSpace();
@@ -1738,8 +1902,12 @@ void KGPUISel::selectStore(StoreInst *SI) {
               SI->getAlign().value(), CacheBits);
     return;
   }
+  if (Ty->isDoubleTy())
+    fail("FP64 (double) memory accesses are not supported in kernel '" +
+         MF->getFunction().getName() + "'");
   if (!(Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(32) ||
-        Ty->isIntegerTy(64) || Ty->isFloatTy() || Ty->isPointerTy()))
+        Ty->isIntegerTy(64) || Ty->isFloatTy() || Ty->isBFloatTy() ||
+        Ty->isPointerTy()))
     fail("unsupported store width/type in C05 (kernel '" +
          MF->getFunction().getName() + "')");
   unsigned Bits = Ty->isIntegerTy()
@@ -1992,6 +2160,458 @@ KGPUISel::PredRef KGPUISel::emitSetpImm(Register A, int64_t Imm, unsigned Cmp,
   MIB.addImm(static_cast<int64_t>(Cmp | (Unsigned ? 8 : 0)));
   addGuard(MIB);
   return PredRef{D, false, false};
+}
+
+void KGPUISel::requireNativeFP(const char *What) const {
+  if (StrictFP)
+    fail(Twine("strict KGPU FP mode is unsupported for ") + What +
+         " in native FP32 backend (kernel '" +
+         MF->getFunction().getName() + "')");
+}
+
+Register KGPUISel::emitLOP3Reg(Register A, Register B, Register C,
+                               unsigned Lut) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::LOP3);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addReg(C);
+  MIB.addImm(static_cast<int64_t>(Lut));
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitLOPIReg(Register A, uint32_t Mask, unsigned Sub) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::LOPI);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(static_cast<int64_t>(Mask & 0xffff));
+  MIB.addImm(static_cast<int64_t>(Sub));
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitShfImm(Register A, unsigned Amt, unsigned Kind) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::SHFI);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(static_cast<int64_t>(Amt & 31));
+  MIB.addImm(static_cast<int64_t>(Kind));
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitFPAndMask(Register A, uint32_t Mask) {
+  Register M = materializeConst(Mask);
+  return emitLOP3Reg(A, M, KGPU::RZ, 0xC0);
+}
+
+Register KGPUISel::emitFPXorMask(Register A, uint32_t Mask) {
+  Register M = materializeConst(Mask);
+  return emitLOP3Reg(A, M, KGPU::RZ, 0x3C);
+}
+
+Register KGPUISel::emitFAddReg(Register A, Register B, bool NegB) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_FADD);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addImm(NegB ? 8 : 0);
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitFMulReg(Register A, Register B) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_FMUL);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addImm(0);
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitFFmaReg(Register A, Register B, Register C,
+                               unsigned Sub) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_FFMA);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addReg(C);
+  MIB.addImm(static_cast<int64_t>(Sub));
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitFMnmxReg(Register A, Register B, bool IsMax) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_FMNMX);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addImm(IsMax ? 2 : 0);
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitMUFUReg(Register A, unsigned Op) {
+  if (Op > 6)
+    fail("invalid MUFU operation in kernel '" + MF->getFunction().getName() +
+         "'");
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_MUFU);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(static_cast<int64_t>(Op));
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitF2IReg(Register A, bool IsUnsigned, bool IsRTZ) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_F2I);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm((IsUnsigned ? 1 : 0) | (IsRTZ ? 2 : 0));
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitI2FReg(Register A, bool IsUnsigned) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_I2F);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(IsUnsigned ? 1 : 0);
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitF2BF16Reg(Register A) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_F2BF2);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(KGPU::RZ);
+  addGuard(MIB);
+  return D;
+}
+
+Register KGPUISel::emitBF16ToF32Reg(Register A, bool High) {
+  Register D = newGPR();
+  MachineInstrBuilder MIB = startMI(KGPU::FP_BF2F);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(High ? 1 : 0);
+  addGuard(MIB);
+  return D;
+}
+
+KGPUISel::PredRef KGPUISel::emitFPCompareReg(Register A, Register B,
+                                             unsigned Cmp) {
+  Register D = newPred(false);
+  MachineInstrBuilder MIB = startMI(KGPU::FP_FSETP);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addReg(B);
+  MIB.addImm(static_cast<int64_t>((Cmp & 7) << 1));
+  addGuard(MIB);
+  return PredRef{D, false, false};
+}
+
+KGPUISel::PredRef KGPUISel::emitFPCompareImm(Register A, uint16_t High16,
+                                             unsigned Cmp) {
+  Register D = newPred(false);
+  MachineInstrBuilder MIB = startMI(KGPU::FP_FSETP_I);
+  MIB.addReg(D, RegState::Define);
+  MIB.addReg(A);
+  MIB.addImm(High16);
+  MIB.addImm(static_cast<int64_t>(Cmp & 7));
+  addGuard(MIB);
+  return PredRef{D, false, false};
+}
+
+KGPUISel::PredRef KGPUISel::emitFCmp(Value *LHS, Value *RHS,
+                                     CmpInst::Predicate P) {
+  requireNativeFP("floating-point compare");
+  if (!LHS->getType()->isFloatTy() || !RHS->getType()->isFloatTy())
+    fail("FP64 or non-FP32 compare is not supported in kernel '" +
+         MF->getFunction().getName() + "'");
+  Register SA = asGPRVal(getVal32(LHS, false));
+  bool UseImm = false;
+  uint16_t ImmHigh = 0;
+  if (auto *CF = dyn_cast<ConstantFP>(RHS)) {
+    uint32_t Bits = static_cast<uint32_t>(
+        CF->getValueAPF().bitcastToAPInt().getZExtValue());
+    if ((Bits & 0xffffu) == 0) {
+      UseImm = true;
+      ImmHigh = static_cast<uint16_t>(Bits >> 16);
+    }
+  }
+  Register SB;
+  if (!UseImm)
+    SB = asGPRVal(getVal32(RHS, false));
+  auto Base = [&](unsigned CmpMode) -> PredRef {
+    return UseImm ? emitFPCompareImm(SA, ImmHigh, CmpMode)
+                  : emitFPCompareReg(SA, SB, CmpMode);
+  };
+  switch (P) {
+  case FCmpInst::FCMP_FALSE:
+    return PredRef{KGPU::PT, true, false};
+  case FCmpInst::FCMP_TRUE:
+    return PredRef{KGPU::PT, false, false};
+  case FCmpInst::FCMP_OEQ:
+    return Base(2);
+  case FCmpInst::FCMP_OGT:
+    return Base(4);
+  case FCmpInst::FCMP_OGE:
+    return Base(5);
+  case FCmpInst::FCMP_OLT:
+    return Base(0);
+  case FCmpInst::FCMP_OLE:
+    return Base(1);
+  case FCmpInst::FCMP_ONE:
+    return combinePreds(Base(6 /*NUM*/), Base(3 /*NE*/), 0 /*AND*/);
+  case FCmpInst::FCMP_ORD:
+    return Base(6);
+  case FCmpInst::FCMP_UNO:
+    return Base(7);
+  case FCmpInst::FCMP_UEQ:
+    return combinePreds(Base(7 /*NAN*/), Base(2 /*EQ*/), 1 /*OR*/);
+  case FCmpInst::FCMP_UGT:
+    return combinePreds(Base(7), Base(4), 1);
+  case FCmpInst::FCMP_UGE:
+    return combinePreds(Base(7), Base(5), 1);
+  case FCmpInst::FCMP_ULT:
+    return combinePreds(Base(7), Base(0), 1);
+  case FCmpInst::FCMP_ULE:
+    return combinePreds(Base(7), Base(1), 1);
+  case FCmpInst::FCMP_UNE:
+    return Base(3);
+  default:
+    fail("unsupported floating-point comparison predicate in kernel '" +
+         MF->getFunction().getName() + "'");
+  }
+}
+
+KGPUISel::PredRef KGPUISel::emitFPClass(Value *X, unsigned Mask) {
+  requireNativeFP("llvm.is.fpclass");
+  Mask &= 0x3ffu;
+  if (Mask == 0)
+    return PredRef{KGPU::PT, true, false};
+  if (Mask == 0x3ffu)
+    return PredRef{KGPU::PT, false, false};
+  Register A = asGPRVal(getVal32(X, false));
+  auto GetNaN = [&]() { return emitFPCompareReg(A, KGPU::RZ, 7 /*NAN*/); };
+  auto GetAbs = [&]() { return emitFPAndMask(A, 0x7fffffffu); };
+  auto GetInf = [&]() {
+    Register Abs = GetAbs();
+    Register Inf = materializeConst(0x7f800000u);
+    return emitFPCompareReg(Abs, Inf, 2 /*EQ*/);
+  };
+  auto GetZero = [&]() {
+    Register Abs = GetAbs();
+    return emitFPCompareReg(Abs, KGPU::RZ, 2 /*EQ*/);
+  };
+  auto GetExp = [&]() {
+    Register Abs = GetAbs();
+    return emitLOPIReg(emitShfImm(Abs, 23, 1), 0xff, 0);
+  };
+  auto GetNormal = [&]() {
+    Register Exp = GetExp();
+    PredRef EZero = emitSetpImm(Exp, 0, 2 /*EQ*/, false);
+    PredRef EAll = emitSetpImm(Exp, 0xff, 2 /*EQ*/, false);
+    PredRef R = combinePreds(EZero, EAll, 1 /*OR*/);
+    R.Neg = !R.Neg;
+    return R;
+  };
+  auto GetSub = [&]() {
+    Register Abs = GetAbs();
+    Register Exp = emitLOPIReg(emitShfImm(Abs, 23, 1), 0xff, 0);
+    Register Frac = emitLOP3Reg(Abs, materializeConst(0x7fffffu), KGPU::RZ,
+                                0xC0);
+    PredRef EZero = emitSetpImm(Exp, 0, 2 /*EQ*/, false);
+    PredRef FZero = emitSetpImm(Frac, 0, 2 /*EQ*/, false);
+    FZero.Neg = !FZero.Neg;
+    return combinePreds(EZero, FZero, 0 /*AND*/);
+  };
+  auto GetNeg = [&]() { return emitSetpImm(A, 0, 0 /*LT*/, false); };
+  auto ApplySign = [&](PredRef Base, bool WantNeg) {
+    PredRef S = GetNeg();
+    if (!WantNeg)
+      S.Neg = !S.Neg;
+    return combinePreds(S, Base, 0 /*AND*/);
+  };
+  if (Mask == 0x0003u)
+    return GetNaN();
+  if (Mask == 0x0204u)
+    return GetInf();
+  if (Mask == 0x0060u)
+    return GetZero();
+  if (Mask == 0x0108u)
+    return GetNormal();
+  if (Mask == 0x0090u)
+    return GetSub();
+  if (Mask == 0x01f8u) { // finite = !(NaN | Inf)
+    PredRef Pn = GetNaN();
+    PredRef Pi = GetInf();
+    PredRef R = combinePreds(Pn, Pi, 1 /*OR*/);
+    R.Neg = !R.Neg;
+    return R;
+  }
+  unsigned Pop = 0;
+  for (unsigned M = Mask; M; M &= M - 1)
+    ++Pop;
+  if (Pop > 4) {
+    PredRef Comp = emitFPClass(X, (~Mask) & 0x3ffu);
+    Comp.Neg = !Comp.Neg;
+    return Comp;
+  }
+  auto ClassPred = [&](unsigned Bit) -> PredRef {
+    switch (Bit) {
+    case 0: { // sNaN
+      PredRef Pn = GetNaN();
+      Register Q = emitLOP3Reg(A, materializeConst(0x400000u), KGPU::RZ, 0xC0);
+      PredRef Quiet = emitSetpImm(Q, 0, 3 /*NE*/, false);
+      Quiet.Neg = !Quiet.Neg;
+      return combinePreds(Pn, Quiet, 0 /*AND*/);
+    }
+    case 1: { // qNaN
+      PredRef Pn = GetNaN();
+      Register Q = emitLOP3Reg(A, materializeConst(0x400000u), KGPU::RZ, 0xC0);
+      PredRef Quiet = emitSetpImm(Q, 0, 3 /*NE*/, false);
+      return combinePreds(Pn, Quiet, 0);
+    }
+    case 2: // NegInf
+      return ApplySign(GetInf(), true);
+    case 3: // NegNormal
+      return ApplySign(GetNormal(), true);
+    case 4: // NegSubnormal
+      return ApplySign(GetSub(), true);
+    case 5: // NegZero
+      return ApplySign(GetZero(), true);
+    case 6: // PosZero
+      return ApplySign(GetZero(), false);
+    case 7: // PosSubnormal
+      return ApplySign(GetSub(), false);
+    case 8: // PosNormal
+      return ApplySign(GetNormal(), false);
+    case 9: // PosInf
+      return ApplySign(GetInf(), false);
+    default:
+      return PredRef{KGPU::PT, true, false};
+    }
+  };
+  bool Have = false;
+  PredRef Result;
+  for (unsigned Bit = 0; Bit < 10; ++Bit) {
+    if ((Mask & (1u << Bit)) == 0)
+      continue;
+    PredRef P = ClassPred(Bit);
+    if (!Have) {
+      Result = P;
+      Have = true;
+    } else {
+      Result = combinePreds(Result, P, 1 /*OR*/);
+    }
+  }
+  if (!Have)
+    return PredRef{KGPU::PT, true, false};
+  return Result;
+}
+
+Register KGPUISel::emitSqrtFReg(Register A) {
+  requireNativeFP("sqrtf lowering");
+  Register R = emitMUFUReg(A, 3 /*RSQ*/);
+  Register Half = materializeConst(0x3f000000u);
+  Register OneHalf = materializeConst(0x3fc00000u);
+  for (int I = 0; I < 2; ++I) {
+    // Keep intermediate magnitudes near 1: 0.5*(x*r)*r avoids underflowing
+    // 0.5*x for tiny normal inputs under FTZ.
+    Register XR = emitFMulReg(A, R);
+    Register T = emitFMulReg(XR, R);
+    Register HalfT = emitFMulReg(T, Half);
+    Register U = emitFAddReg(OneHalf, HalfT, true);
+    R = emitFMulReg(R, U);
+  }
+  Register S = emitFMulReg(A, R);
+  // One fused residual correction removes the 1-ulp seed/rounding bias:
+  // err = fma(-S, S, A), S = S + err * (0.5 * R).
+  Register Err = emitFFmaReg(S, S, A, 2 /*neg src0*/);
+  Register HalfR = emitFMulReg(Half, R);
+  Register Corr = emitFMulReg(Err, HalfR);
+  S = emitFAddReg(S, Corr, false);
+  Register QNaN = materializeConst(0x7fc00000u);
+  Register PosInf = materializeConst(0x7f800000u);
+  Register SignZero = emitFPAndMask(A, 0x80000000u);
+  PredRef PZero = emitFPCompareReg(A, KGPU::RZ, 2 /*EQ*/);
+  PredRef PNeg = emitFPCompareReg(A, KGPU::RZ, 0 /*LT*/);
+  PredRef PInf = emitFPCompareReg(A, PosInf, 2 /*EQ*/);
+  PredRef PNaN = emitFPCompareReg(A, KGPU::RZ, 7 /*NAN*/);
+  Register Res = S;
+  Res = emitSel(PosInf, Res, false, PInf);
+  Res = emitSel(SignZero, Res, false, PZero);
+  Res = emitSel(QNaN, Res, false, PNeg);
+  Res = emitSel(QNaN, Res, false, PNaN);
+  return Res;
+}
+
+Register KGPUISel::emitFDivReg(Register A, Register B) {
+  requireNativeFP("floating-point division");
+  Register Two = materializeConst(0x40000000u);
+  // Scale both operands by a power of two when |B| is extreme so MUFU.RCP
+  // and the Newton intermediates stay normal under FTZ/DAZ. Scaling is exact
+  // and leaves the quotient unchanged.
+  Register BigThresh = materializeConst(0x71800000u);   // 2^100
+  Register SmallThresh = materializeConst(0x0d800000u); // 2^-100
+  Register ScaleDown = materializeConst(0x1f800000u);   // 2^-64
+  Register ScaleUp = materializeConst(0x5f800000u);     // 2^64
+  Register Scale = materializeConst(0x3f800000u);       // 1.0
+  PredRef PBigB = emitFPCompareReg(B, BigThresh, 4 /*GT*/);
+  PredRef PSmallB = emitFPCompareReg(B, SmallThresh, 0 /*LT*/);
+  Scale = emitSel(ScaleDown, Scale, false, PBigB);
+  Scale = emitSel(ScaleUp, Scale, false, PSmallB);
+  Register AS = emitFMulReg(A, Scale);
+  Register BS = emitFMulReg(B, Scale);
+  Register R0 = emitMUFUReg(BS, 2 /*RCP*/);
+  Register T = emitFMulReg(BS, R0);
+  Register U = emitFAddReg(Two, T, true);
+  Register R1 = emitFMulReg(R0, U);
+  T = emitFMulReg(BS, R1);
+  U = emitFAddReg(Two, T, true);
+  Register R2 = emitFMulReg(R1, U);
+  Register Q = emitFMulReg(AS, R2);
+  Register BQ = emitFMulReg(BS, Q);
+  Register Err = emitFAddReg(AS, BQ, true);
+  Register Corr = emitFMulReg(Err, R2);
+  Register Q2 = emitFAddReg(Q, Corr, false);
+  Register QNaN = materializeConst(0x7fc00000u);
+  Register Xor = emitLOP3Reg(A, B, KGPU::RZ, 0x3c);
+  Register Sgn = emitFPAndMask(Xor, 0x80000000u);
+  Register InfBits = materializeConst(0x7f800000u);
+  Register SignInf = emitLOP3Reg(Sgn, InfBits, KGPU::RZ, 0xfc);
+  Register AbsA = emitFPAndMask(A, 0x7fffffffu);
+  Register AbsB = emitFPAndMask(B, 0x7fffffffu);
+  PredRef PNaN = emitFPCompareReg(A, B, 7 /*NAN*/);
+  PredRef PA0 = emitFPCompareReg(A, KGPU::RZ, 2 /*EQ*/);
+  PredRef PB0 = emitFPCompareReg(B, KGPU::RZ, 2 /*EQ*/);
+  PredRef PAInf = emitFPCompareReg(AbsA, InfBits, 2);
+  PredRef PBInf = emitFPCompareReg(AbsB, InfBits, 2);
+  Register Res = Q2;
+  Res = emitSel(SignInf, Res, false, PAInf);
+  Res = emitSel(Sgn, Res, false, PBInf);
+  Res = emitSel(Sgn, Res, false, PA0);
+  Res = emitSel(SignInf, Res, false, PB0);
+  Res = emitSel(QNaN, Res, false, combinePreds(PA0, PB0, 0));
+  Res = emitSel(QNaN, Res, false, combinePreds(PAInf, PBInf, 0));
+  Res = emitSel(QNaN, Res, false, PNaN);
+  return Res;
 }
 
 KGPUISel::PredRef KGPUISel::combinePreds(const PredRef &A, const PredRef &B,
@@ -3696,6 +4316,12 @@ void KGPUISel::selectCast(CastInst *CI) {
   Type *DstTy = CI->getDestTy();
   unsigned SB = MF->getDataLayout().getTypeSizeInBits(SrcTy).getFixedValue();
   unsigned DB = MF->getDataLayout().getTypeSizeInBits(DstTy).getFixedValue();
+  if (SrcTy->isDoubleTy() || DstTy->isDoubleTy())
+    fail("FP64 (double) casts are not supported in KGPU native FP32 mode "
+         "(kernel '" + MF->getFunction().getName() + "')");
+  if (SrcTy->isHalfTy() || DstTy->isHalfTy())
+    fail("FP16 (half) casts are not supported in KGPU native FP32/BF16 mode "
+         "(kernel '" + MF->getFunction().getName() + "')");
   auto Supported32 = [](Type *Ty) {
     return Ty->isIntegerTy(32) || Ty->isFloatTy() || Ty->isPointerTy();
   };
@@ -3801,6 +4427,64 @@ void KGPUISel::selectCast(CastInst *CI) {
     }
     fail("unsupported trunc cast in C05 (kernel '" +
          MF->getFunction().getName() + "')");
+  }
+
+  if (auto *FT = dyn_cast<FPTruncInst>(CI)) {
+    if (FT->getSrcTy()->isFloatTy() && FT->getDestTy()->isBFloatTy()) {
+      requireNativeFP("FP32 to BF16 conversion");
+      Register A = asGPRVal(getVal32(FT->getOperand(0), false));
+      Register D = emitF2BF16Reg(A);
+      Values[CI] = ValueRef{D, false, Register(), false, 16};
+      return;
+    }
+    fail("unsupported floating-point trunc cast in kernel '" +
+         MF->getFunction().getName() + "'");
+  }
+  if (auto *FE = dyn_cast<FPExtInst>(CI)) {
+    if (FE->getSrcTy()->isBFloatTy() && FE->getDestTy()->isFloatTy()) {
+      requireNativeFP("BF16 to FP32 conversion");
+      ValueRef S = getVal(FE->getOperand(0));
+      Register A = asGPRVal(S);
+      Register D = emitBF16ToF32Reg(A, false);
+      Values[CI] = ValueRef{D, false, Register(), false, 32};
+      return;
+    }
+    fail("unsupported floating-point extension cast in kernel '" +
+         MF->getFunction().getName() + "'");
+  }
+  if (isa<FPToSIInst>(CI) || isa<FPToUIInst>(CI)) {
+    requireNativeFP("FP32 to integer conversion");
+    if (DB != 32)
+      fail("only 32-bit FP-to-integer conversion is supported in kernel '" +
+           MF->getFunction().getName() + "'");
+    Register A;
+    Value *Op = CI->getOperand(0);
+    if (Op->getType()->isFloatTy()) {
+      A = asGPRVal(getVal32(Op, false));
+    } else if (Op->getType()->isBFloatTy()) {
+      A = asGPRVal(getVal(Op));
+      A = emitBF16ToF32Reg(A, false);
+    } else {
+      fail("unsupported source type for FP-to-integer conversion in kernel '" +
+           MF->getFunction().getName() + "'");
+    }
+    bool IsUnsigned = isa<FPToUIInst>(CI);
+    Register D = emitF2IReg(A, IsUnsigned, /*IsRTZ=*/true);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
+  }
+  if (isa<SIToFPInst>(CI) || isa<UIToFPInst>(CI)) {
+    requireNativeFP("integer to FP32 conversion");
+    if (!DstTy->isFloatTy() || SB > 32)
+      fail("unsupported integer-to-FP conversion width in kernel '" +
+           MF->getFunction().getName() + "'");
+    bool IsUnsigned = isa<UIToFPInst>(CI);
+    Value *Op = CI->getOperand(0);
+    ValueRef S = getVal32(Op, !IsUnsigned);
+    Register A = asGPRVal(S);
+    Register D = emitI2FReg(A, IsUnsigned);
+    Values[CI] = ValueRef{D, false, Register(), false, 32};
+    return;
   }
 
   bool Signed = isa<SExtInst>(CI);
@@ -3983,25 +4667,46 @@ void KGPUISel::selectBinary(BinaryOperator *BO) {
            MF->getFunction().getName() + "')");
     }
   }
-  if (Ty->isFloatTy() && BO->getOpcode() == Instruction::FAdd) {
-    Register A = asGPR(BO->getOperand(0));
-    ValueRef B = getVal(BO->getOperand(1));
-    Register D = newGPR();
-    if (B.Uniform) {
-      MachineInstrBuilder MIB = startMI(KGPU::FADD_UR);
-      MIB.addReg(D, RegState::Define);
-      MIB.addReg(A);
-      MIB.addReg(B.Reg);
-      addGuard(MIB);
-    } else {
-      MachineInstrBuilder MIB = startMI(KGPU::FADD_R);
-      MIB.addReg(D, RegState::Define);
-      MIB.addReg(A);
-      MIB.addReg(B.Reg);
-      addGuard(MIB);
+  if (Ty->isDoubleTy())
+    fail("FP64 (double) arithmetic is not supported in KGPU native FP32 mode "
+         "(kernel '" + MF->getFunction().getName() + "')");
+  if (Ty->isHalfTy())
+    fail("FP16 arithmetic is not supported in KGPU native FP32 mode (kernel '" +
+         MF->getFunction().getName() + "')");
+  if (Ty->isFloatTy()) {
+    requireNativeFP("floating-point arithmetic");
+    switch (BO->getOpcode()) {
+    case Instruction::FAdd: {
+      Register A = asGPRVal(getVal32(BO->getOperand(0), false));
+      Register B = asGPRVal(getVal32(BO->getOperand(1), false));
+      Values[BO] = ValueRef{emitFAddReg(A, B, false), false, Register(),
+                            false, 32};
+      return;
     }
-    Values[BO] = ValueRef{D, false, Register(), false, 32};
-    return;
+    case Instruction::FSub: {
+      Register A = asGPRVal(getVal32(BO->getOperand(0), false));
+      Register B = asGPRVal(getVal32(BO->getOperand(1), false));
+      Values[BO] = ValueRef{emitFAddReg(A, B, true), false, Register(),
+                            false, 32};
+      return;
+    }
+    case Instruction::FMul: {
+      Register A = asGPRVal(getVal32(BO->getOperand(0), false));
+      Register B = asGPRVal(getVal32(BO->getOperand(1), false));
+      Values[BO] = ValueRef{emitFMulReg(A, B), false, Register(), false, 32};
+      return;
+    }
+    case Instruction::FDiv: {
+      Register A = asGPRVal(getVal32(BO->getOperand(0), false));
+      Register B = asGPRVal(getVal32(BO->getOperand(1), false));
+      Values[BO] = ValueRef{emitFDivReg(A, B), false, Register(), false, 32};
+      return;
+    }
+    default:
+      fail("unsupported floating-point binary operator '" +
+           Twine(BO->getOpcodeName()) + "' in kernel '" +
+           MF->getFunction().getName() + "'");
+    }
   }
   fail("unsupported binary operator '" + Twine(BO->getOpcodeName()) +
        "' of type " + Twine(Ty->getTypeID()) + " in C05 (kernel '" +
@@ -4048,6 +4753,20 @@ void KGPUISel::selectInstruction(Instruction &I) {
     selectInsertElement(IE);
     return;
   }
+  if (auto *UO = dyn_cast<UnaryOperator>(&I)) {
+    if (UO->getOpcode() == Instruction::FNeg) {
+      requireNativeFP("fneg lowering");
+      if (!UO->getType()->isFloatTy())
+        fail("FP64/unsupported type fneg is not supported in kernel '" +
+             MF->getFunction().getName() + "'");
+      Register A = asGPRVal(getVal32(UO->getOperand(0), false));
+      Values[UO] = ValueRef{emitFPXorMask(A, 0x80000000u), false, Register(),
+                            false, 32};
+      return;
+    }
+    fail("unsupported unary operator '" + Twine(UO->getOpcodeName()) +
+         "' in kernel '" + MF->getFunction().getName() + "'");
+  }
   if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
     if (!ForceNoDefer && BO->hasOneUse()) {
       unsigned Bits = BO->getType()->isIntegerTy()
@@ -4084,7 +4803,7 @@ void KGPUISel::selectInstruction(Instruction &I) {
     selectCast(CI);
     return;
   }
-  if (isa<ICmpInst>(I))
+  if (isa<ICmpInst>(I) || isa<FCmpInst>(I))
     return;
   if (auto *SI = dyn_cast<SelectInst>(&I)) {
     selectSelect(SI);
@@ -4160,6 +4879,9 @@ bool KGPUISel::isUniformCFGValue(const Value *V,
     return isUniformCFGValue(BO->getOperand(0), Vis) &&
            isUniformCFGValue(BO->getOperand(1), Vis);
   if (const auto *Cmp = dyn_cast<ICmpInst>(V))
+    return isUniformCFGValue(Cmp->getOperand(0), Vis) &&
+           isUniformCFGValue(Cmp->getOperand(1), Vis);
+  if (const auto *Cmp = dyn_cast<FCmpInst>(V))
     return isUniformCFGValue(Cmp->getOperand(0), Vis) &&
            isUniformCFGValue(Cmp->getOperand(1), Vis);
   if (const auto *Cast = dyn_cast<CastInst>(V))
@@ -4464,6 +5186,12 @@ void KGPUISel::selectUniformCFG(Function &F) {
       if (I.isTerminator())
         break;
       if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
+        PredRef P = getPred(Cmp);
+        Register G = predicateToGPR(P);
+        Values[Cmp] = ValueRef{G, false, Register(), false, 1};
+        continue;
+      }
+      if (auto *Cmp = dyn_cast<FCmpInst>(&I)) {
         PredRef P = getPred(Cmp);
         Register G = predicateToGPR(P);
         Values[Cmp] = ValueRef{G, false, Register(), false, 1};
@@ -4780,6 +5508,11 @@ void KGPUISel::selectStateMachine(Function &F) {
         Register G = predicateToGPR(P);
         Preds.erase(Cmp);
         Values[Cmp] = ValueRef{G, false, Register(), false, 1};
+      } else if (auto *Cmp = dyn_cast<FCmpInst>(&I)) {
+        PredRef P = getPred(Cmp);
+        Register G = predicateToGPR(P);
+        Preds.erase(Cmp);
+        Values[Cmp] = ValueRef{G, false, Register(), false, 1};
       } else {
         selectInstruction(I);
         if (I.getType()->isIntegerTy(1) && !Values.count(&I)) {
@@ -5012,6 +5745,18 @@ bool KGPUISel::runOnMachineFunction(MachineFunction &MFn) {
   GuardReg = KGPU::PT;
   GuardInv = 0;
   ForceNoDefer = false;
+  StrictFP = false;
+  if (NamedMDNode *NM = F.getParent()->getNamedMetadata("kgpu.fp_mode")) {
+    if (NM->getNumOperands() > 0) {
+      if (MDNode *N = NM->getOperand(0)) {
+        for (Metadata *MD : N->operands()) {
+          if (auto *S = dyn_cast<MDString>(MD))
+            if (S->getString() == "strict")
+              StrictFP = true;
+        }
+      }
+    }
+  }
   Values.clear();
   Preds.clear();
   Addrs.clear();

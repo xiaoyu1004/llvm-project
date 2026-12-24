@@ -25,6 +25,13 @@ public:
   bool isCheapToSpeculateCtlz(Type *Ty) const override {
     return Ty->isIntegerTy(32);
   }
+  bool shouldFormOverflowOp(unsigned Opcode, EVT VT,
+                            bool CmpUses) const override {
+    (void)Opcode;
+    (void)VT;
+    (void)CmpUses;
+    return false;
+  }
 };
 
 } // namespace llvm

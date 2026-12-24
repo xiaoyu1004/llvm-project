@@ -54,4 +54,10 @@ let Attributes = [NoThrow] in {
   def __builtin_kgpu_ldcg_u32 : KGPUBuiltin<"unsigned int(void const *)">;
   def __builtin_kgpu_stcg_u32 : KGPUBuiltin<"void(void *, unsigned int)">;
   def __builtin_kgpu_stwt_u32 : KGPUBuiltin<"void(void *, unsigned int)">;
+  def __builtin_kgpu_mufu : KGPUBuiltin<"float(float, _Constant int)">;
+  def __builtin_kgpu_f2i : KGPUBuiltin<"unsigned int(float, _Constant int, _Constant int)">;
+  def __builtin_kgpu_i2f : KGPUBuiltin<"float(unsigned int, _Constant int)">;
+  def __builtin_kgpu_f2bf16 : KGPUBuiltin<"unsigned int(float)">;
+  def __builtin_kgpu_bf16_to_f32 : KGPUBuiltin<"float(unsigned int, _Constant int)">;
+  def __builtin_kgpu_f2bf16_pair : KGPUBuiltin<"unsigned int(float, float)">;
 }

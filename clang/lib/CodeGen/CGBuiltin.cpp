@@ -21664,6 +21664,71 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
     Builder.Insert(RMW);
     return RMW;
   }
+  case KGPU::BI__builtin_kgpu_mufu: {
+    llvm::Value *X = EmitScalarExpr(E->getArg(0));
+    int64_t Op = E->getArg(1)->EvaluateKnownConstInt(getContext()).getSExtValue();
+    if (Op < 0 || Op > 6) {
+      CGM.ErrorUnsupported(E, "unsupported mufu operation");
+      return llvm::UndefValue::get(ConvertType(E->getType()));
+    }
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_mufu_f32);
+    return Builder.CreateCall(Fn, {X, Builder.getInt32(static_cast<uint32_t>(Op))},
+                              "kgpu.mufu");
+  }
+  case KGPU::BI__builtin_kgpu_f2i: {
+    llvm::Value *X = EmitScalarExpr(E->getArg(0));
+    int64_t IsUnsigned =
+        E->getArg(1)->EvaluateKnownConstInt(getContext()).getSExtValue();
+    int64_t IsRTZ =
+        E->getArg(2)->EvaluateKnownConstInt(getContext()).getSExtValue();
+    if (IsUnsigned < 0 || IsUnsigned > 1 || IsRTZ < 0 || IsRTZ > 1) {
+      CGM.ErrorUnsupported(E, "unsupported f2i mode");
+      return llvm::UndefValue::get(ConvertType(E->getType()));
+    }
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_f2i_f32);
+    return Builder.CreateCall(
+        Fn, {X, Builder.getInt32(static_cast<uint32_t>(IsUnsigned)),
+             Builder.getInt32(static_cast<uint32_t>(IsRTZ))},
+        "kgpu.f2i");
+  }
+  case KGPU::BI__builtin_kgpu_i2f: {
+    llvm::Value *X = EmitScalarExpr(E->getArg(0));
+    X = Builder.CreateIntCast(X, Builder.getInt32Ty(), false);
+    int64_t IsUnsigned =
+        E->getArg(1)->EvaluateKnownConstInt(getContext()).getSExtValue();
+    if (IsUnsigned < 0 || IsUnsigned > 1) {
+      CGM.ErrorUnsupported(E, "unsupported i2f mode");
+      return llvm::UndefValue::get(ConvertType(E->getType()));
+    }
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_i2f_i32);
+    return Builder.CreateCall(
+        Fn, {X, Builder.getInt32(static_cast<uint32_t>(IsUnsigned))},
+        "kgpu.i2f");
+  }
+  case KGPU::BI__builtin_kgpu_f2bf16: {
+    llvm::Value *X = EmitScalarExpr(E->getArg(0));
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_f2bf16_f32);
+    return Builder.CreateCall(Fn, {X}, "kgpu.f2bf16");
+  }
+  case KGPU::BI__builtin_kgpu_f2bf16_pair: {
+    llvm::Value *Lo = EmitScalarExpr(E->getArg(0));
+    llvm::Value *Hi = EmitScalarExpr(E->getArg(1));
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_f2bf16x2_f32);
+    return Builder.CreateCall(Fn, {Lo, Hi}, "kgpu.f2bf16x2");
+  }
+  case KGPU::BI__builtin_kgpu_bf16_to_f32: {
+    llvm::Value *X = EmitScalarExpr(E->getArg(0));
+    X = Builder.CreateIntCast(X, Builder.getInt32Ty(), false);
+    int64_t High =
+        E->getArg(1)->EvaluateKnownConstInt(getContext()).getSExtValue();
+    if (High < 0 || High > 1) {
+      CGM.ErrorUnsupported(E, "unsupported bf16 extraction mode");
+      return llvm::UndefValue::get(ConvertType(E->getType()));
+    }
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_bf16_to_f32);
+    return Builder.CreateCall(
+        Fn, {X, Builder.getInt32(static_cast<uint32_t>(High))}, "kgpu.bf2f");
+  }
   case KGPU::BI__builtin_kgpu_shfl_i32:
   case KGPU::BI__builtin_kgpu_shfl_i64: {
     llvm::Intrinsic::ID Sid = llvm::Intrinsic::kgpu_shfl_i32;

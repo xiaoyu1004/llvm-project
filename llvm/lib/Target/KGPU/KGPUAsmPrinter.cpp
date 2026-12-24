@@ -26,6 +26,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+#include <array>
 #include <string>
 
 using namespace llvm;
@@ -43,6 +44,7 @@ class KGPUAsmPrinter : public AsmPrinter {
   std::string regName(Register R) const;
   void emitRawBranchOrVote(const MachineInstr *MI);
   void emitRawC09(const MachineInstr *MI);
+  void emitRawC11(const MachineInstr *MI);
 
 public:
   explicit KGPUAsmPrinter(TargetMachine &TM,
@@ -71,6 +73,7 @@ public:
   void emitFunctionBodyStart() override;
   void emitFunctionBodyEnd() override;
   void emitInstruction(const MachineInstr *MI) override;
+  void resolveBankConflicts(MachineFunction &MF);
 };
 
 bool KGPUAsmPrinter::doInitialization(Module &M) {
@@ -82,7 +85,127 @@ bool KGPUAsmPrinter::doFinalization(Module &M) {
   return false;
 }
 
+void KGPUAsmPrinter::resolveBankConflicts(MachineFunction &MF) {
+  const MCRegisterInfo *MRI = TM.getMCRegisterInfo();
+  const TargetRegisterClass &GPRCls = KGPU::GPR32RegClass;
+  BitVector Reserved = MF.getSubtarget().getRegisterInfo()->getReservedRegs(MF);
+  std::array<MCRegister, 128> EncToReg{};
+  for (unsigned RegNo = 1; RegNo < MRI->getNumRegs(); ++RegNo) {
+    MCRegister MR(RegNo);
+    if (!GPRCls.contains(MR))
+      continue;
+    unsigned Enc = MRI->getEncodingValue(MR);
+    if (Enc < EncToReg.size())
+      EncToReg[Enc] = MR;
+  }
+  auto IsAvailable = [&](unsigned Enc) -> bool {
+    if (Enc >= EncToReg.size() || !EncToReg[Enc].isValid())
+      return false;
+    MCRegister MR = EncToReg[Enc];
+    return MR != KGPU::RZ && !Reserved.test(MR);
+  };
+  auto UsedCounts = [&]() {
+    std::array<unsigned, 128> Used{};
+    for (const MachineBasicBlock &MBB : MF)
+      for (const MachineInstr &MI : MBB)
+        for (const MachineOperand &MO : MI.operands()) {
+          if (!MO.isReg() || !MO.getReg())
+            continue;
+          MCRegister MR = MO.getReg().asMCReg();
+          if (!GPRCls.contains(MR) || MR == KGPU::RZ)
+            continue;
+          unsigned Enc = MRI->getEncodingValue(MR);
+          if (Enc < Used.size())
+            Used[Enc]++;
+        }
+    return Used;
+  };
+  auto RenameEnc = [&](unsigned FromEnc, unsigned ToEnc) {
+    MCRegister FromMR = EncToReg[FromEnc];
+    MCRegister ToMR = EncToReg[ToEnc];
+    for (MachineBasicBlock &MBB : MF)
+      for (MachineInstr &MI : MBB)
+        for (MachineOperand &MO : MI.operands()) {
+          if (!MO.isReg() || !MO.getReg())
+            continue;
+          MCRegister MR = MO.getReg().asMCReg();
+          if (MR == FromMR)
+            MO.setReg(Register(ToMR));
+          else if (MR == ToMR)
+            MO.setReg(Register(FromMR));
+        }
+  };
+  for (unsigned Iter = 0; Iter < 512; ++Iter) {
+    bool Changed = false;
+    auto Used = UsedCounts();
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        SmallVector<unsigned, 4> Sources;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (!MO.isReg() || MO.isDef() || !MO.getReg())
+            continue;
+          MCRegister MR = MO.getReg().asMCReg();
+          if (!GPRCls.contains(MR) || MR == KGPU::RZ)
+            continue;
+          Sources.push_back(MRI->getEncodingValue(MR));
+        }
+        if (Sources.size() < 3)
+          continue;
+        unsigned Counts[4] = {0, 0, 0, 0};
+        for (unsigned Enc : Sources)
+          Counts[Enc % 4]++;
+        for (unsigned Bank = 0; Bank < 4 && !Changed; ++Bank) {
+          if (Counts[Bank] < 3)
+            continue;
+          unsigned SrcEnc = 0;
+          bool HaveSrc = false;
+          for (unsigned Enc : Sources) {
+            if (Enc % 4 == Bank && IsAvailable(Enc)) {
+              SrcEnc = Enc;
+              HaveSrc = true;
+              break;
+            }
+          }
+          if (!HaveSrc)
+            continue;
+          unsigned Partner = 0;
+          bool Found = false;
+          for (unsigned Enc = 0; Enc < 128; ++Enc) {
+            if (!IsAvailable(Enc) || Enc == SrcEnc || Enc % 4 == Bank)
+              continue;
+            if (Used[Enc] == 0) {
+              Partner = Enc;
+              Found = true;
+              break;
+            }
+          }
+          if (!Found) {
+            for (unsigned Enc = 0; Enc < 128; ++Enc) {
+              if (!IsAvailable(Enc) || Enc == SrcEnc || Enc % 4 == Bank)
+                continue;
+              Partner = Enc;
+              Found = true;
+              break;
+            }
+          }
+          if (!Found)
+            continue;
+          RenameEnc(SrcEnc, Partner);
+          Changed = true;
+        }
+        if (Changed)
+          break;
+      }
+      if (Changed)
+        break;
+    }
+    if (!Changed)
+      break;
+  }
+}
+
 void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
+  resolveBankConflicts(MF);
   const Function &F = MF.getFunction();
   const MCRegisterInfo *MRI = TM.getMCRegisterInfo();
   const TargetRegisterClass &GPRCls = KGPU::GPR32RegClass;
@@ -175,6 +298,17 @@ void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
       case KGPU::BAR_SYNC:
       case KGPU::ATOM_RMW:
       case KGPU::MEMBAR:
+      case KGPU::FP_FADD:
+      case KGPU::FP_FMUL:
+      case KGPU::FP_FFMA:
+      case KGPU::FP_FMNMX:
+      case KGPU::FP_FSETP:
+      case KGPU::FP_FSETP_I:
+      case KGPU::FP_F2BF2:
+      case KGPU::FP_BF2F:
+      case KGPU::FP_F2I:
+      case KGPU::FP_I2F:
+      case KGPU::FP_MUFU:
         break;
       default:
         report_fatal_error("KGPU: unexpected instruction opcode " +
@@ -556,6 +690,193 @@ void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
   }
 }
 
+void KGPUAsmPrinter::emitRawC11(const MachineInstr *MI) {
+  unsigned Op = MI->getOpcode();
+  auto PrintGuard = [&](Register Guard, int64_t Inv) -> std::string {
+    if (Guard == KGPU::PT && !Inv)
+      return "";
+    if (Guard == KGPU::UPT && !Inv)
+      return "";
+    return std::string(Inv ? "@!" : "@") + regName(Guard) + " ";
+  };
+  auto SwappedGuard = [&](Register Guard, int64_t Inv) -> std::string {
+    // Raw C11 instructions carry a VGPR predicate guard.
+    if ((Guard == KGPU::PT || Guard == KGPU::UPT) && Inv == 0)
+      return "";
+    return std::string(Inv ? "@!" : "@") + regName(Guard) + " ";
+  };
+  auto CmpName = [](unsigned C) -> const char * {
+    static const char *Names[] = {"LT", "LE", "EQ", "NE",
+                                  "GT", "GE", "NUM", "NAN"};
+    return C < 8 ? Names[C] : "EQ";
+  };
+  auto RegTok = [&](Register R, bool Neg, bool Abs) -> std::string {
+    if (!Neg && !Abs)
+      return regName(R);
+    std::string T;
+    if (Neg)
+      T += "-";
+    if (Abs)
+      T += "|";
+    T += regName(R);
+    if (Abs)
+      T += "|";
+    return T;
+  };
+  if (Op == KGPU::FP_FADD || Op == KGPU::FP_FMUL) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    Register B = MI->getOperand(2).getReg();
+    int64_t Sub = MI->getOperand(3).getImm();
+    Register Guard = MI->getOperand(4).getReg();
+    int64_t Inv = MI->getOperand(5).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += Op == KGPU::FP_FADD ? "FADD " : "FMUL ";
+    S += regName(Dst) + ", ";
+    S += RegTok(A, (Sub & 2) != 0, (Sub & 16) != 0) + ", ";
+    S += RegTok(B, (Sub & 8) != 0, Op == KGPU::FP_FMUL && (Sub & 32) != 0);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_FFMA) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    Register B = MI->getOperand(2).getReg();
+    Register C = MI->getOperand(3).getReg();
+    int64_t Sub = MI->getOperand(4).getImm();
+    Register Guard = MI->getOperand(5).getReg();
+    int64_t Inv = MI->getOperand(6).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += "FFMA " + regName(Dst) + ", ";
+    S += RegTok(A, (Sub & 2) != 0, (Sub & 16) != 0) + ", ";
+    S += RegTok(B, (Sub & 4) != 0, false) + ", ";
+    S += RegTok(C, (Sub & 8) != 0, false);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_FMNMX) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    Register B = MI->getOperand(2).getReg();
+    int64_t Sub = MI->getOperand(3).getImm();
+    Register Guard = MI->getOperand(4).getReg();
+    int64_t Inv = MI->getOperand(5).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += (Sub & 2) ? "FMNMX.MAX " : "FMNMX.MIN ";
+    S += regName(Dst) + ", " + regName(A) + ", " + regName(B);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_FSETP) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    Register B = MI->getOperand(2).getReg();
+    int64_t Sub = MI->getOperand(3).getImm();
+    Register Guard = MI->getOperand(4).getReg();
+    int64_t Inv = MI->getOperand(5).getImm();
+    unsigned Cmp = static_cast<unsigned>((Sub >> 1) & 7);
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += "FSETP.";
+    S += CmpName(Cmp);
+    S += " " + regName(Dst) + ", " + regName(A) + ", " + regName(B) + ", PT";
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_FSETP_I) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    int64_t Imm = static_cast<int16_t>(MI->getOperand(2).getImm() & 0xffff);
+    int64_t Sub = MI->getOperand(3).getImm();
+    Register Guard = MI->getOperand(4).getReg();
+    int64_t Inv = MI->getOperand(5).getImm();
+    unsigned Cmp = static_cast<unsigned>(Sub & 7);
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += "FSETP.";
+    S += CmpName(Cmp);
+    S += ".I ";
+    S += regName(Dst) + ", " + regName(A) + ", " +
+         std::to_string(static_cast<int64_t>(Imm));
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_F2BF2) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    Register B = MI->getOperand(2).getReg();
+    Register Guard = MI->getOperand(3).getReg();
+    int64_t Inv = MI->getOperand(4).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += "F2BF2 " + regName(Dst) + ", " + regName(A) + ", " + regName(B);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_BF2F) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    int64_t Sub = MI->getOperand(2).getImm();
+    Register Guard = MI->getOperand(3).getReg();
+    int64_t Inv = MI->getOperand(4).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += (Sub & 1) ? "BF2F.HI " : "BF2F.LO ";
+    S += regName(Dst) + ", " + regName(A);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_F2I) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    int64_t Sub = MI->getOperand(2).getImm();
+    Register Guard = MI->getOperand(3).getReg();
+    int64_t Inv = MI->getOperand(4).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += (Sub & 1) ? "F2I.U32." : "F2I.S32.";
+    S += (Sub & 2) ? "RTZ " : "RNE ";
+    S += regName(Dst) + ", " + regName(A);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_I2F) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    int64_t Sub = MI->getOperand(2).getImm();
+    Register Guard = MI->getOperand(3).getReg();
+    int64_t Inv = MI->getOperand(4).getImm();
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += (Sub & 1) ? "I2F.U32 " : "I2F.S32 ";
+    S += regName(Dst) + ", " + regName(A);
+    writeLine(S);
+    return;
+  }
+  if (Op == KGPU::FP_MUFU) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register A = MI->getOperand(1).getReg();
+    int64_t Sub = MI->getOperand(2).getImm();
+    Register Guard = MI->getOperand(3).getReg();
+    int64_t Inv = MI->getOperand(4).getImm();
+    static const char *Names[] = {"EX2", "LG2", "RCP", "RSQ",
+                                  "TANH", "SIN", "COS"};
+    if (Sub < 0 || Sub > 6)
+      report_fatal_error("KGPU: invalid MUFU opcode in raw printer", false);
+    std::string S = "\t";
+    S += SwappedGuard(Guard, Inv);
+    S += "MUFU.";
+    S += Names[Sub];
+    S += " " + regName(Dst) + ", " + regName(A);
+    writeLine(S);
+    return;
+  }
+  report_fatal_error("KGPU: unsupported C11 raw instruction", false);
+}
+
 void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (!EmitCurrentKernel)
     return;
@@ -584,6 +905,19 @@ void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   case KGPU::ATOM_RMW:
   case KGPU::MEMBAR:
     emitRawC09(MI);
+    return;
+  case KGPU::FP_FADD:
+  case KGPU::FP_FMUL:
+  case KGPU::FP_FFMA:
+  case KGPU::FP_FMNMX:
+  case KGPU::FP_FSETP:
+  case KGPU::FP_FSETP_I:
+  case KGPU::FP_F2BF2:
+  case KGPU::FP_BF2F:
+  case KGPU::FP_F2I:
+  case KGPU::FP_I2F:
+  case KGPU::FP_MUFU:
+    emitRawC11(MI);
     return;
   default:
     break;

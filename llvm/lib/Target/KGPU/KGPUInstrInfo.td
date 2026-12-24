@@ -159,6 +159,54 @@ def VOTEU_R : KGPUVOTEUFormat<(outs UR32:$dst, UPRED:$up),
 def FADD_R : KGPURFormat<(outs GPR32:$dst), (ins GPR32:$ra, GPR32:$rb, PRED:$guard, i32imm:$guardinv), "fadd", 0x02>;
 def FADD_UR : KGPURFormat<(outs GPR32:$dst), (ins GPR32:$ra, UR32:$rb, PRED:$guard, i32imm:$guardinv), "fadd", 0x02>;
 
+// C11 raw-printed FP32, conversion and SFU instructions. Operand payloads
+// follow sw/compiler/kasm_parser.py and doc/01; KGPUAsmPrinter emits the exact
+// KASM spelling including modifiers.
+def FP_FADD : KGPURFormat<(outs GPR32:$dst),
+                          (ins GPR32:$ra, GPR32:$rb, i32imm:$sub,
+                               PRED:$guard, i32imm:$guardinv),
+                          "fp_fadd", 0x02>;
+def FP_FMUL : KGPURFormat<(outs GPR32:$dst),
+                          (ins GPR32:$ra, GPR32:$rb, i32imm:$sub,
+                               PRED:$guard, i32imm:$guardinv),
+                          "fp_fmul", 0x03>;
+def FP_FFMA : KGPURFormat<(outs GPR32:$dst),
+                          (ins GPR32:$ra, GPR32:$rb, GPR32:$rc, i32imm:$sub,
+                               PRED:$guard, i32imm:$guardinv),
+                          "fp_ffma", 0x01>;
+def FP_FMNMX : KGPURFormat<(outs GPR32:$dst),
+                           (ins GPR32:$ra, GPR32:$rb, i32imm:$sub,
+                                PRED:$guard, i32imm:$guardinv),
+                           "fp_fmnmx", 0x06>;
+def FP_FSETP : KGPURFormat<(outs PRED:$dst),
+                           (ins GPR32:$ra, GPR32:$rb, i32imm:$sub,
+                                PRED:$guard, i32imm:$guardinv),
+                           "fp_fsetp", 0x07>;
+def FP_FSETP_I : KGPUI16Format<(outs PRED:$dst),
+                               (ins GPR32:$ra, i32imm:$imm, i32imm:$sub,
+                                    PRED:$guard, i32imm:$guardinv),
+                               "fp_fsetp.i", 0x08>;
+def FP_F2BF2 : KGPURFormat<(outs GPR32:$dst),
+                           (ins GPR32:$ra, GPR32:$rb,
+                                PRED:$guard, i32imm:$guardinv),
+                           "fp_f2bf2", 0x09>;
+def FP_BF2F : KGPURFormat<(outs GPR32:$dst),
+                          (ins GPR32:$ra, i32imm:$sub,
+                               PRED:$guard, i32imm:$guardinv),
+                          "fp_bf2f", 0x0A>;
+def FP_F2I : KGPURFormat<(outs GPR32:$dst),
+                         (ins GPR32:$ra, i32imm:$sub,
+                              PRED:$guard, i32imm:$guardinv),
+                         "fp_f2i", 0x0B>;
+def FP_I2F : KGPURFormat<(outs GPR32:$dst),
+                         (ins GPR32:$ra, i32imm:$sub,
+                              PRED:$guard, i32imm:$guardinv),
+                         "fp_i2f", 0x0C>;
+def FP_MUFU : KGPURFormat<(outs GPR32:$dst),
+                          (ins GPR32:$ra, i32imm:$sub,
+                               PRED:$guard, i32imm:$guardinv),
+                          "fp_mufu", 0x0D>;
+
 // LDG (opcode 0x35), I16: Rd = global[size][Ra + simm16].
 def LDG : KGPUI16Format<(outs GPR32:$dst), (ins GPR32:$base, i32imm:$offset, i32imm:$size, PRED:$guard, i32imm:$guardinv), "ldg", 0x35>;
 // LDG.UR (opcode 0x36), R: Rd = global[size][URa + Rb + simm7*4].

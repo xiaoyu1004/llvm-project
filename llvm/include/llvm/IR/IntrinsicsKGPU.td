@@ -35,4 +35,10 @@ let TargetPrefix = "kgpu" in {
   def int_kgpu_read_smid : Intrinsic<[llvm_i32_ty], [], [IntrNoMem], "llvm.kgpu.read.smid">;
   def int_kgpu_membar_cta : Intrinsic<[], [], [IntrHasSideEffects], "llvm.kgpu.membar.cta">;
   def int_kgpu_membar_gpu : Intrinsic<[], [], [IntrHasSideEffects], "llvm.kgpu.membar.gpu">;
+  def int_kgpu_mufu_f32 : Intrinsic<[llvm_float_ty], [llvm_float_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.mufu.f32">;
+  def int_kgpu_f2i_f32 : Intrinsic<[llvm_i32_ty], [llvm_float_ty, llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.f2i.f32">;
+  def int_kgpu_i2f_i32 : Intrinsic<[llvm_float_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.i2f.i32">;
+  def int_kgpu_f2bf16_f32 : Intrinsic<[llvm_i32_ty], [llvm_float_ty], [IntrNoMem], "llvm.kgpu.f2bf16.f32">;
+  def int_kgpu_f2bf16x2_f32 : Intrinsic<[llvm_i32_ty], [llvm_float_ty, llvm_float_ty], [IntrNoMem], "llvm.kgpu.f2bf16x2.f32">;
+  def int_kgpu_bf16_to_f32 : Intrinsic<[llvm_float_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.bf16.to.f32">;
 }
