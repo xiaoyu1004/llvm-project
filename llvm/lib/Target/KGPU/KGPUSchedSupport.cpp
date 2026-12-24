@@ -334,6 +334,17 @@ static KGPUOpModel baseModel(unsigned Opcode, const char *Name) {
     M.IsMem = true;
     M.IsAtomic = true;
     break;
+  case KGPU::MBAR_INIT:
+  case KGPU::MBAR_ARRIVE:
+  case KGPU::MBAR_WAIT:
+  case KGPU::UTMA_LD:
+  case KGPU::UTMA_ST:
+  case KGPU::UMMA:
+  case KGPU::SETMAXREG:
+  case KGPU::LDTM32:
+  case KGPU::STTM32:
+  case KGPU::LDTM128:
+  case KGPU::STTM128:
   case KGPU::MEMBAR:
   case KGPU::BAR_SYNC:
     M.Pipe = KGPUPipeClass::Barrier;

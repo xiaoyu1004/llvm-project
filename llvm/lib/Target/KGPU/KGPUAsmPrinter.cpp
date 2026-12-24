@@ -49,6 +49,7 @@ class KGPUAsmPrinter : public AsmPrinter {
   void emitRawBranchOrVote(const MachineInstr *MI);
   void emitRawC09(const MachineInstr *MI);
   void emitRawC11(const MachineInstr *MI);
+  void emitRawAsync(const MachineInstr *MI);
 
 public:
   explicit KGPUAsmPrinter(TargetMachine &TM,
@@ -192,6 +193,17 @@ void KGPUAsmPrinter::checkAndCollectResources(MachineFunction &MF) {
       case KGPU::FP_F2I:
       case KGPU::FP_I2F:
       case KGPU::FP_MUFU:
+      case KGPU::MBAR_INIT:
+      case KGPU::MBAR_ARRIVE:
+      case KGPU::MBAR_WAIT:
+      case KGPU::UTMA_LD:
+      case KGPU::UTMA_ST:
+      case KGPU::UMMA:
+      case KGPU::SETMAXREG:
+      case KGPU::LDTM32:
+      case KGPU::STTM32:
+      case KGPU::LDTM128:
+      case KGPU::STTM128:
         break;
       default:
         report_fatal_error("KGPU: unexpected instruction opcode " +
@@ -581,6 +593,78 @@ void KGPUAsmPrinter::emitRawC09(const MachineInstr *MI) {
   }
 }
 
+void KGPUAsmPrinter::emitRawAsync(const MachineInstr *MI) {
+  unsigned Op = MI->getOpcode();
+  auto PrintGuard = [&](Register Guard, int64_t Inv) -> std::string {
+    if ((Guard == KGPU::PT || Guard == KGPU::UPT) && Inv == 0)
+      return "";
+    return std::string(Inv ? "@!" : "@") + regName(Guard) + " ";
+  };
+  std::string S = "\t";
+  if (Op == KGPU::MBAR_INIT) {
+    int64_t Imm = MI->getOperand(0).getImm();
+    S += PrintGuard(MI->getOperand(1).getReg(), MI->getOperand(2).getImm());
+    S += "MBAR.INIT " + std::to_string(Imm & 7) + ", " +
+         std::to_string((Imm >> 3) & 0x1FF);
+  } else if (Op == KGPU::MBAR_ARRIVE) {
+    int64_t Id = MI->getOperand(0).getImm();
+    S += PrintGuard(MI->getOperand(1).getReg(), MI->getOperand(2).getImm());
+    S += "MBAR.ARRIVE " + std::to_string(Id & 7);
+  } else if (Op == KGPU::MBAR_WAIT) {
+    int64_t Id = MI->getOperand(0).getImm();
+    Register Phase = MI->getOperand(1).getReg();
+    S += PrintGuard(MI->getOperand(2).getReg(), MI->getOperand(3).getImm());
+    S += "MBAR.WAIT " + std::to_string(Id & 7) + ", " + regName(Phase);
+  } else if (Op == KGPU::UTMA_LD || Op == KGPU::UTMA_ST) {
+    int64_t Smem = MI->getOperand(0).getImm();
+    Register Addr = MI->getOperand(1).getReg();
+    Register Stride = MI->getOperand(2).getReg();
+    Register Box = MI->getOperand(3).getReg();
+    S += PrintGuard(MI->getOperand(4).getReg(), MI->getOperand(5).getImm());
+    S += (Op == KGPU::UTMA_ST ? "UTMA.ST " : "UTMA.LD ");
+    S += std::to_string(Smem & 0x7FF) + ", " + regName(Addr) + ", " +
+         regName(Stride) + ", " + regName(Box);
+  } else if (Op == KGPU::UMMA) {
+    int64_t Tmem = MI->getOperand(0).getImm();
+    int64_t RowA = MI->getOperand(1).getImm();
+    int64_t RowB = MI->getOperand(2).getImm();
+    int64_t Mbar = MI->getOperand(3).getImm();
+    int64_t Flags = MI->getOperand(4).getImm();
+    S += PrintGuard(MI->getOperand(5).getReg(), MI->getOperand(6).getImm());
+    S += (Flags & 4) ? "UMMA.INT8" : "UMMA.BF16";
+    if (Flags & 2)
+      S += ".Z";
+    S += " TMEM" + std::to_string(Tmem & 1) + ", " +
+         std::to_string(RowA & 0x7FF) + ", " + std::to_string(RowB & 0x7FF);
+    if (Flags & 1)
+      S += ", MBAR" + std::to_string(Mbar & 7);
+  } else if (Op == KGPU::SETMAXREG) {
+    int64_t Target = MI->getOperand(0).getImm();
+    int64_t Inc = MI->getOperand(1).getImm();
+    S += PrintGuard(MI->getOperand(2).getReg(), MI->getOperand(3).getImm());
+    S += Inc ? "SETMAXREG.INC " : "SETMAXREG.DEC ";
+    S += std::to_string(Target & 0xFFFF);
+  } else if (Op == KGPU::LDTM32 || Op == KGPU::STTM32) {
+    bool Store = Op == KGPU::STTM32;
+    Register Val = MI->getOperand(0).getReg();
+    Register Base = MI->getOperand(1).getReg();
+    int64_t Imm16 = MI->getOperand(2).getImm();
+    S += PrintGuard(MI->getOperand(3).getReg(), MI->getOperand(4).getImm());
+    S += Store ? "STTM.32 " : "LDTM.32 ";
+    S += regName(Val) + ", [" + regName(Base) + " + " +
+         std::to_string(Imm16 & 0xFFFF) + "]";
+  } else if (Op == KGPU::LDTM128 || Op == KGPU::STTM128) {
+    Register Coord = MI->getOperand(0).getReg();
+    int64_t Imm16 = MI->getOperand(1).getImm();
+    S += PrintGuard(MI->getOperand(2).getReg(), MI->getOperand(3).getImm());
+    S += (Op == KGPU::STTM128 ? "STTM.128 R120, [" : "LDTM.128 R120, [");
+    S += regName(Coord) + " + " + std::to_string(Imm16 & 0xFFFF) + "]";
+  } else {
+    report_fatal_error("KGPU: invalid async opcode in raw printer", false);
+  }
+  writeLine(S);
+}
+
 void KGPUAsmPrinter::emitRawC11(const MachineInstr *MI) {
   unsigned Op = MI->getOpcode();
   auto PrintGuard = [&](Register Guard, int64_t Inv) -> std::string {
@@ -821,6 +905,19 @@ void KGPUAsmPrinter::emitInstruction(const MachineInstr *MI) {
   case KGPU::ATOM_RMW:
   case KGPU::MEMBAR:
     emitRawC09(MI);
+    return;
+  case KGPU::MBAR_INIT:
+  case KGPU::MBAR_ARRIVE:
+  case KGPU::MBAR_WAIT:
+  case KGPU::UTMA_LD:
+  case KGPU::UTMA_ST:
+  case KGPU::UMMA:
+  case KGPU::SETMAXREG:
+  case KGPU::LDTM32:
+  case KGPU::STTM32:
+  case KGPU::LDTM128:
+  case KGPU::STTM128:
+    emitRawAsync(MI);
     return;
   case KGPU::FP_FADD:
   case KGPU::FP_FMUL:

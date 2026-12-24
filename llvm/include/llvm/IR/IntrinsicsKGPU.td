@@ -41,4 +41,16 @@ let TargetPrefix = "kgpu" in {
   def int_kgpu_f2bf16_f32 : Intrinsic<[llvm_i32_ty], [llvm_float_ty], [IntrNoMem], "llvm.kgpu.f2bf16.f32">;
   def int_kgpu_f2bf16x2_f32 : Intrinsic<[llvm_i32_ty], [llvm_float_ty, llvm_float_ty], [IntrNoMem], "llvm.kgpu.f2bf16x2.f32">;
   def int_kgpu_bf16_to_f32 : Intrinsic<[llvm_float_ty], [llvm_i32_ty, llvm_i32_ty], [IntrNoMem], "llvm.kgpu.bf16.to.f32">;
+  def int_kgpu_smem_keep : Intrinsic<[], [llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.smem.keep">;
+  def int_kgpu_mbar_init : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.mbar.init">;
+  def int_kgpu_mbar_arrive : Intrinsic<[], [llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.mbar.arrive">;
+  def int_kgpu_mbar_wait : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects, IntrConvergent], "llvm.kgpu.mbar.wait">;
+  def int_kgpu_tma_load : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.tma.load">;
+  def int_kgpu_tma_store : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.tma.store">;
+  def int_kgpu_umma : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.umma">;
+  def int_kgpu_setmaxreg : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.setmaxreg">;
+  def int_kgpu_tmem_load32 : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.tmem.load32">;
+  def int_kgpu_tmem_store32 : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.tmem.store32">;
+  def int_kgpu_tmem_load128 : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.tmem.load128">;
+  def int_kgpu_tmem_store128 : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty, llvm_i32_ty], [IntrHasSideEffects], "llvm.kgpu.tmem.store128">;
 }

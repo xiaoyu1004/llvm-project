@@ -60,4 +60,16 @@ let Attributes = [NoThrow] in {
   def __builtin_kgpu_f2bf16 : KGPUBuiltin<"unsigned int(float)">;
   def __builtin_kgpu_bf16_to_f32 : KGPUBuiltin<"float(unsigned int, _Constant int)">;
   def __builtin_kgpu_f2bf16_pair : KGPUBuiltin<"unsigned int(float, float)">;
+  def __builtin_kgpu_smem_keep : KGPUBuiltin<"void(void const *)">;
+  def __builtin_kgpu_mbar_init : KGPUBuiltin<"void(unsigned int, unsigned int)">;
+  def __builtin_kgpu_mbar_arrive : KGPUBuiltin<"void(unsigned int)">;
+  def __builtin_kgpu_mbar_wait : KGPUBuiltin<"void(unsigned int, unsigned int)">;
+  def __builtin_kgpu_tma_load : KGPUBuiltin<"void(unsigned int, void const *, unsigned int, unsigned int)">;
+  def __builtin_kgpu_tma_store : KGPUBuiltin<"void(unsigned int, void *, unsigned int, unsigned int)">;
+  def __builtin_kgpu_umma : KGPUBuiltin<"void(unsigned int, unsigned int, unsigned int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_setmaxreg : KGPUBuiltin<"void(unsigned int, unsigned int)">;
+  def __builtin_kgpu_tmem_load32 : KGPUBuiltin<"unsigned int(unsigned int, unsigned int)">;
+  def __builtin_kgpu_tmem_store32 : KGPUBuiltin<"void(unsigned int, unsigned int, unsigned int)">;
+  def __builtin_kgpu_tmem_load128 : KGPUBuiltin<"void(unsigned int *, unsigned int, unsigned int)">;
+  def __builtin_kgpu_tmem_store128 : KGPUBuiltin<"void(unsigned int const *, unsigned int, unsigned int)">;
 }

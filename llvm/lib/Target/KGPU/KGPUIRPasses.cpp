@@ -2591,8 +2591,170 @@ PreservedAnalyses KGPULowerAtomicsAndFencesPass::run(Module &M,
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
+static bool verifyAsyncProtocol(Module &M) {
+  for (Function &F : M) {
+    if (!F.hasFnAttribute("kgpu-kernel") || F.isDeclaration())
+      continue;
+    DenseSet<uint64_t> Inited;
+    struct Pending {
+      uint64_t Mbar;
+      uint64_t Base;
+      uint64_t Span;
+      bool Write;
+    };
+    SmallVector<Pending, 8> PendingOps;
+    bool UnsyncedUMMA = false;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB)
+        continue;
+      auto GetConst = [&](unsigned N) -> const ConstantInt * {
+        return dyn_cast<ConstantInt>(CB->getArgOperand(N));
+      };
+      switch (CB->getIntrinsicID()) {
+      default:
+        continue;
+      case Intrinsic::kgpu_mbar_init: {
+        const ConstantInt *Id = GetConst(0);
+        const ConstantInt *Cnt = GetConst(1);
+        if (!Id || !Cnt)
+          return kgpuError(M, I, "KGPU MBAR.INIT requires constant id/count");
+        uint64_t ID = Id->getZExtValue();
+        if (ID > 7)
+          return kgpuError(M, I, "KGPU MBAR.INIT id out of range");
+        if (Cnt->getZExtValue() == 0 || Cnt->getZExtValue() > 511)
+          return kgpuError(M, I, "KGPU MBAR.INIT count out of range");
+        if (!Inited.insert(ID).second)
+          return kgpuError(M, I, "KGPU duplicate MBAR.INIT for barrier " +
+                                     Twine(ID) + " in kernel '" + F.getName() +
+                                     "'");
+        break;
+      }
+      case Intrinsic::kgpu_mbar_arrive: {
+        const ConstantInt *Id = GetConst(0);
+        if (!Id || Id->getZExtValue() > 7 ||
+            !Inited.count(Id->getZExtValue()))
+          return kgpuError(M, I, "KGPU MBAR.ARRIVE references uninitialized "
+                                 "barrier in kernel '" + F.getName() + "'");
+        break;
+      }
+      case Intrinsic::kgpu_mbar_wait: {
+        const ConstantInt *Id = GetConst(0);
+        if (!Id || Id->getZExtValue() > 7 ||
+            !Inited.count(Id->getZExtValue()))
+          return kgpuError(M, I, "KGPU MBAR.WAIT references uninitialized "
+                                 "barrier in kernel '" + F.getName() + "'");
+        uint64_t ID = Id->getZExtValue();
+        PendingOps.erase(
+            std::remove_if(PendingOps.begin(), PendingOps.end(),
+                           [&](const Pending &P) {
+                             return P.Mbar == ID || P.Mbar == UINT64_MAX;
+                           }),
+            PendingOps.end());
+        UnsyncedUMMA = false;
+        break;
+      }
+      case Intrinsic::kgpu_tma_load:
+      case Intrinsic::kgpu_tma_store: {
+        bool IsLoad = CB->getIntrinsicID() == Intrinsic::kgpu_tma_load;
+        const ConstantInt *Base = GetConst(0);
+        const ConstantInt *Box = GetConst(3);
+        if (!Base || !Box)
+          return kgpuError(M, I, "KGPU UTMA requires constant smemBase and "
+                                 "box descriptor in kernel '" +
+                                     F.getName() + "'");
+        uint64_t BV = Base->getZExtValue();
+        uint32_t BoxV = static_cast<uint32_t>(Box->getZExtValue());
+        uint64_t Mbar = (BoxV >> 29) & 7u;
+        uint64_t Valid = (BoxV >> 20) & 0x1ffu;
+        uint64_t Rows = ((BoxV >> 12) & 0xffu) + 1u;
+        uint64_t Chunks = ((BoxV >> 6) & 0x3fu) + 1u;
+        bool Pack = (BoxV >> 1) & 1u;
+        bool Notify = BoxV & 1u;
+        if (BV > 2047)
+          return kgpuError(M, I, "KGPU UTMA smemBase out of range");
+        if (Valid > Rows)
+          return kgpuError(M, I, "KGPU UTMA validRows exceeds numRows in "
+                                 "kernel '" + F.getName() + "'");
+        if (Pack && Rows > 64)
+          return kgpuError(M, I, "KGPU packed UTMA descriptor allows at most "
+                                 "64 rows");
+        uint64_t BaseHalf = BV * 2;
+        uint64_t Span = Pack ? Chunks * 64 : Rows * Chunks;
+        if (BaseHalf + Span > 4096)
+          return kgpuError(M, I, "KGPU UTMA descriptor accesses shared memory "
+                                 "beyond 128KB in kernel '" +
+                                     F.getName() + "'");
+        if (!Inited.count(Mbar))
+          return kgpuError(M, I, "KGPU UTMA references uninitialized MBAR in "
+                                 "kernel '" + F.getName() + "'");
+        for (const Pending &P : PendingOps) {
+          bool Overlap = !(BaseHalf + Span <= P.Base ||
+                           P.Base + P.Span <= BaseHalf);
+          if (Overlap && P.Span != 0)
+            return kgpuError(M, I, "KGPU UTMA reuses shared memory before "
+                                   "waiting for the previous transfer in "
+                                   "kernel '" +
+                                       F.getName() + "'");
+        }
+        PendingOps.push_back(
+            Pending{(!IsLoad && !Notify) ? UINT64_MAX : Mbar, BaseHalf, Span,
+                    IsLoad});
+        break;
+      }
+      case Intrinsic::kgpu_umma: {
+        const ConstantInt *Tmem = GetConst(0);
+        const ConstantInt *RowA = GetConst(1);
+        const ConstantInt *RowB = GetConst(2);
+        const ConstantInt *Mbar = GetConst(3);
+        const ConstantInt *Flags = GetConst(4);
+        if (!Tmem || !RowA || !RowB || !Mbar || !Flags)
+          return kgpuError(M, I, "KGPU UMMA requires constant operands in "
+                                 "kernel '" + F.getName() + "'");
+        bool IsInt8 = (Flags->getZExtValue() & 4u) != 0;
+        uint64_t Rows = IsInt8 ? 32u : 64u;
+        if (RowA->getZExtValue() + Rows > 2048 ||
+            RowB->getZExtValue() + Rows > 2048)
+          return kgpuError(M, I, "KGPU UMMA operand rows exceed shared memory "
+                                 "in kernel '" + F.getName() + "'");
+        UnsyncedUMMA = true;
+        if (Flags->getZExtValue() & 1u) {
+          uint64_t MB = Mbar->getZExtValue();
+          if (MB > 7 || !Inited.count(MB))
+            return kgpuError(M, I, "KGPU UMMA notification references "
+                                   "uninitialized MBAR in kernel '" +
+                                       F.getName() + "'");
+          PendingOps.push_back(Pending{MB, 0, 0, false});
+        }
+        break;
+      }
+      case Intrinsic::kgpu_tmem_load32:
+      case Intrinsic::kgpu_tmem_load128: {
+        if (UnsyncedUMMA)
+          return kgpuError(M, I, "KGPU TMEM read before UMMA completion wait "
+                                 "in kernel '" + F.getName() + "'");
+        break;
+      }
+      }
+    }
+    if (UnsyncedUMMA)
+      return kgpuError(M, "KGPU UMMA result is never awaited in kernel '" +
+                              F.getName() + "'");
+    bool HasUnwaited = false;
+    for (const Pending &P : PendingOps)
+      if (P.Mbar != UINT64_MAX)
+        HasUnwaited = true;
+    if (HasUnwaited)
+      return kgpuError(M, "KGPU asynchronous operation is never awaited in "
+                          "kernel '" + F.getName() + "'");
+  }
+  return true;
+}
+
 PreservedAnalyses KGPULowerKernelArgsPass::run(Module &M,
                                                ModuleAnalysisManager &) {
+  if (!verifyAsyncProtocol(M))
+    return PreservedAnalyses::all();
   bool Changed = lowerBlockShape(M);
   Changed |= runLowerKernelArgs(M);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();

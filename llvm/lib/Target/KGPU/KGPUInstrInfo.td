@@ -339,6 +339,84 @@ def ATOM_RMW : KGPURFormat<(outs GPR32:$dst),
   let hasSideEffects = 1;
 }
 
+// Async/Tensor operations (raw text printer; KASM scheduler handles encoding).
+def MBAR_INIT : KGPUI16Format<(outs),
+                              (ins i32imm:$imm, UPRED:$guard, i32imm:$guardinv),
+                              "mbar.init", 0x3F> {
+  let hasSideEffects = 1;
+}
+def MBAR_ARRIVE : KGPUI16Format<(outs),
+                                (ins i32imm:$imm, UPRED:$guard,
+                                     i32imm:$guardinv),
+                                "mbar.arrive", 0x3F> {
+  let hasSideEffects = 1;
+}
+def MBAR_WAIT : KGPUI16Format<(outs),
+                              (ins i32imm:$imm, UR32:$phase, UPRED:$guard,
+                                   i32imm:$guardinv),
+                              "mbar.wait", 0x3F> {
+  let hasSideEffects = 1;
+}
+def UTMA_LD : KGPUI16Format<(outs),
+                            (ins i32imm:$smem, UR32:$addr, UR32:$stride,
+                                 UR32:$box, UPRED:$guard, i32imm:$guardinv),
+                            "utma.ld", 0x3D> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+def UTMA_ST : KGPUI16Format<(outs),
+                            (ins i32imm:$smem, UR32:$addr, UR32:$stride,
+                                 UR32:$box, UPRED:$guard, i32imm:$guardinv),
+                            "utma.st", 0x3D> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+  let mayStore = 1;
+}
+def UMMA : KGPUI16Format<(outs),
+                         (ins i32imm:$tmem, i32imm:$rowa, i32imm:$rowb,
+                              i32imm:$mbar, i32imm:$flags, UPRED:$guard,
+                              i32imm:$guardinv),
+                         "umma", 0x3E> {
+  let hasSideEffects = 1;
+}
+def SETMAXREG : KGPUI16Format<(outs),
+                              (ins i32imm:$target, i32imm:$inc, UPRED:$guard,
+                                   i32imm:$guardinv),
+                              "setmaxreg", 0x3F> {
+  let hasSideEffects = 1;
+}
+def LDTM32 : KGPUI16Format<(outs GPR32:$dst),
+                           (ins GPR32:$base, i32imm:$imm16, PRED:$guard,
+                                i32imm:$guardinv),
+                           "ldtm.32", 0x3F> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+}
+def STTM32 : KGPUI16Format<(outs),
+                           (ins GPR32:$val, GPR32:$base, i32imm:$imm16,
+                                PRED:$guard, i32imm:$guardinv),
+                           "sttm.32", 0x3F> {
+  let hasSideEffects = 1;
+  let mayStore = 1;
+}
+def LDTM128 : KGPUI16Format<(outs),
+                            (ins UR32:$coord, i32imm:$imm16, UPRED:$guard,
+                                 i32imm:$guardinv),
+                            "ldtm.128", 0x3F> {
+  let hasSideEffects = 1;
+  let mayLoad = 1;
+  let Defs = [R120, R121, R122, R123];
+}
+def STTM128 : KGPUI16Format<(outs),
+                            (ins UR32:$coord, i32imm:$imm16, UPRED:$guard,
+                                 i32imm:$guardinv),
+                            "sttm.128", 0x3F> {
+  let hasSideEffects = 1;
+  let mayStore = 1;
+  let Uses = [R120, R121, R122, R123];
+}
+
 // MEMBAR (opcode 0x3C), I16: scope=0 CTA, scope=1 GPU.
 def MEMBAR : KGPUI16Format<(outs),
                            (ins i32imm:$scope, UPRED:$guard, i32imm:$guardinv),

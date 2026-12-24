@@ -841,6 +841,174 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     MIB.addImm(0);
     return;
   }
+  if (Name == "llvm.kgpu.smem.keep")
+    return;
+  if (Name == "llvm.kgpu.mbar.init" ||
+      Name == "llvm.kgpu.mbar.arrive" ||
+      Name == "llvm.kgpu.mbar.wait" || Name == "llvm.kgpu.tma.load" ||
+      Name == "llvm.kgpu.tma.store" || Name == "llvm.kgpu.umma" ||
+      Name == "llvm.kgpu.setmaxreg" ||
+      Name == "llvm.kgpu.tmem.load32" ||
+      Name == "llvm.kgpu.tmem.store32" ||
+      Name == "llvm.kgpu.tmem.load128" ||
+      Name == "llvm.kgpu.tmem.store128") {
+    auto ConstArg = [&](unsigned I, const char *What) -> uint64_t {
+      auto *C = dyn_cast<ConstantInt>(CI->getArgOperand(I));
+      if (!C)
+        fail(Twine("KGPU ") + What +
+             " requires a constant argument in kernel '" +
+             MF->getFunction().getName() + "'");
+      return C->getZExtValue();
+    };
+    auto ToUR = [&](Value *V) -> Register {
+      if (auto *C = dyn_cast<ConstantInt>(V))
+        return materializeURConst(static_cast<uint32_t>(C->getZExtValue()));
+      return asURVal(getVal(V));
+    };
+    if (Name == "llvm.kgpu.mbar.init") {
+      uint64_t Id = ConstArg(0, "MBAR.INIT") & 7;
+      uint64_t Count = ConstArg(1, "MBAR.INIT") & 0x1FF;
+      MachineInstrBuilder MIB = startMI(KGPU::MBAR_INIT);
+      MIB.addImm(static_cast<int64_t>(Id | (Count << 3)));
+      addUniformGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.mbar.arrive") {
+      uint64_t Id = ConstArg(0, "MBAR.ARRIVE") & 7;
+      MachineInstrBuilder MIB = startMI(KGPU::MBAR_ARRIVE);
+      MIB.addImm(static_cast<int64_t>(Id));
+      addUniformGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.mbar.wait") {
+      if (GuardReg != KGPU::PT || GuardInv != 0)
+        fail("MBAR.WAIT inside predicated region is not supported");
+      uint64_t Id = ConstArg(0, "MBAR.WAIT") & 7;
+      Value *Phase = CI->getArgOperand(1);
+      Register PhaseUR = Register(KGPU::URZ);
+      if (auto *C = dyn_cast<ConstantInt>(Phase))
+        PhaseUR = (C->getZExtValue() & 1) ? materializeURConst(1)
+                                          : Register(KGPU::URZ);
+      else
+        PhaseUR = asURVal(getVal(Phase));
+      MachineInstrBuilder MIB = startMI(KGPU::MBAR_WAIT);
+      MIB.addImm(static_cast<int64_t>(Id));
+      MIB.addReg(PhaseUR);
+      addUniformGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.tma.load" || Name == "llvm.kgpu.tma.store") {
+      if (GuardReg != KGPU::PT || GuardInv != 0)
+        fail("UTMA inside predicated region is not supported");
+      uint64_t Smem = ConstArg(0, "UTMA") & 0x7FF;
+      Register Addr = ToUR(CI->getArgOperand(1));
+      Register Stride = ToUR(CI->getArgOperand(2));
+      Register Box = ToUR(CI->getArgOperand(3));
+      MachineInstrBuilder MIB =
+          startMI(Name.ends_with(".load") ? KGPU::UTMA_LD : KGPU::UTMA_ST);
+      MIB.addImm(static_cast<int64_t>(Smem));
+      MIB.addReg(Addr);
+      MIB.addReg(Stride);
+      MIB.addReg(Box);
+      addUniformGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.umma") {
+      if (GuardReg != KGPU::PT || GuardInv != 0)
+        fail("UMMA inside predicated region is not supported");
+      uint64_t Tmem = ConstArg(0, "UMMA") & 1;
+      uint64_t RowA = ConstArg(1, "UMMA") & 0x7FF;
+      uint64_t RowB = ConstArg(2, "UMMA") & 0x7FF;
+      uint64_t Mbar = ConstArg(3, "UMMA") & 7;
+      uint64_t Flags = ConstArg(4, "UMMA") & 7;
+      MachineInstrBuilder MIB = startMI(KGPU::UMMA);
+      MIB.addImm(static_cast<int64_t>(Tmem));
+      MIB.addImm(static_cast<int64_t>(RowA));
+      MIB.addImm(static_cast<int64_t>(RowB));
+      MIB.addImm(static_cast<int64_t>(Mbar));
+      MIB.addImm(static_cast<int64_t>(Flags));
+      addUniformGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.setmaxreg") {
+      if (GuardReg != KGPU::PT || GuardInv != 0)
+        fail("SETMAXREG inside predicated region is not supported");
+      uint64_t Inc = ConstArg(0, "SETMAXREG") & 1;
+      uint64_t Target = ConstArg(1, "SETMAXREG") & 0xFFFF;
+      MachineInstrBuilder MIB = startMI(KGPU::SETMAXREG);
+      MIB.addImm(static_cast<int64_t>(Target));
+      MIB.addImm(static_cast<int64_t>(Inc));
+      addUniformGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.tmem.load32" ||
+        Name == "llvm.kgpu.tmem.store32") {
+      if (GuardReg != KGPU::PT || GuardInv != 0)
+        fail("TMEM .32 access inside predicated region is not supported");
+      bool IsStore = Name.ends_with(".store32");
+      uint64_t Imm16 = ConstArg(IsStore ? 2 : 1, "TMEM.32") & 0xFFFF;
+      if (!IsStore) {
+        Value *Coord = CI->getArgOperand(0);
+        Register Base = asGPRVal(getVal32(Coord, false));
+        Register Dst = newGPR();
+        MachineInstrBuilder MIB = startMI(KGPU::LDTM32);
+        MIB.addReg(Dst, RegState::Define);
+        MIB.addReg(Base);
+        MIB.addImm(static_cast<int64_t>(Imm16));
+        addGuard(MIB);
+        Values[CI] = ValueRef{Dst, false, Register(), false, 32};
+        return;
+      }
+      Value *Val = CI->getArgOperand(0);
+      Value *Coord = CI->getArgOperand(1);
+      Register ValR = asGPRVal(getVal32(Val, false));
+      Register Base = asGPRVal(getVal32(Coord, false));
+      MachineInstrBuilder MIB = startMI(KGPU::STTM32);
+      MIB.addReg(ValR);
+      MIB.addReg(Base);
+      MIB.addImm(static_cast<int64_t>(Imm16));
+      addGuard(MIB);
+      return;
+    }
+    if (Name == "llvm.kgpu.tmem.load128" ||
+        Name == "llvm.kgpu.tmem.store128") {
+      if (GuardReg != KGPU::PT || GuardInv != 0)
+        fail("TMEM .128 access inside predicated region is not supported");
+      Value *Ptr = CI->getArgOperand(0);
+      Value *Coord = CI->getArgOperand(1);
+      uint64_t Imm16 = ConstArg(2, "TMEM.128") & 0xFFFF;
+      Register Base = asGPRVal(getVal32(Ptr, false));
+      Register CoordUR = ToUR(Coord);
+      if (Name == "llvm.kgpu.tmem.load128") {
+        MachineInstrBuilder L = startMI(KGPU::LDTM128);
+        L.addReg(CoordUR);
+        L.addImm(static_cast<int64_t>(Imm16));
+        addUniformGuard(L);
+        for (unsigned I = 0; I != 4; ++I) {
+          MachineInstrBuilder S = startMI(KGPU::STG_SZ);
+          S.addReg(Register(KGPU::R120 + I));
+          S.addReg(Base);
+          S.addImm(static_cast<int64_t>(I * 4));
+          S.addImm(4);
+          addGuard(S);
+        }
+      } else {
+        for (unsigned I = 0; I != 4; ++I) {
+          MachineInstrBuilder Ld = startMI(KGPU::LDG_SZ);
+          Ld.addReg(Register(KGPU::R120 + I), RegState::Define);
+          Ld.addReg(Base);
+          Ld.addImm(static_cast<int64_t>(I * 4));
+          Ld.addImm(4);
+          addGuard(Ld);
+        }
+        MachineInstrBuilder S = startMI(KGPU::STTM128);
+        S.addReg(CoordUR);
+        S.addImm(static_cast<int64_t>(Imm16));
+        addUniformGuard(S);
+      }
+      return;
+    }
+  }
   if (Name.starts_with("llvm.kgpu.vote.")) {
     Value *PredArg = CI->getArgOperand(1);
     PredRef P;

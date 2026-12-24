@@ -21729,6 +21729,102 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(
         Fn, {X, Builder.getInt32(static_cast<uint32_t>(High))}, "kgpu.bf2f");
   }
+  case KGPU::BI__builtin_kgpu_smem_keep: {
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_smem_keep);
+    llvm::Value *Addr = Builder.CreatePtrToInt(
+        EmitScalarExpr(E->getArg(0)), Builder.getInt32Ty());
+    return Builder.CreateCall(Fn, {Addr});
+  }
+  case KGPU::BI__builtin_kgpu_mbar_init:
+  case KGPU::BI__builtin_kgpu_mbar_arrive:
+  case KGPU::BI__builtin_kgpu_mbar_wait:
+  case KGPU::BI__builtin_kgpu_tma_load:
+  case KGPU::BI__builtin_kgpu_tma_store:
+  case KGPU::BI__builtin_kgpu_umma:
+  case KGPU::BI__builtin_kgpu_setmaxreg:
+  case KGPU::BI__builtin_kgpu_tmem_load32:
+  case KGPU::BI__builtin_kgpu_tmem_store32:
+  case KGPU::BI__builtin_kgpu_tmem_load128:
+  case KGPU::BI__builtin_kgpu_tmem_store128: {
+    auto I32 = [&](llvm::Value *V) {
+      if (V->getType()->isIntegerTy(32))
+        return V;
+      return static_cast<llvm::Value *>(Builder.CreateIntCast(
+          V, Builder.getInt32Ty(), false));
+    };
+    auto Ptr32 = [&](llvm::Value *V) {
+      llvm::Type *ITy = Builder.getIntPtrTy(CGM.getDataLayout());
+      return I32(Builder.CreatePtrToInt(V, ITy));
+    };
+    if (BuiltinID == KGPU::BI__builtin_kgpu_mbar_init) {
+      llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_mbar_init);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))),
+               I32(EmitScalarExpr(E->getArg(1)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_mbar_arrive) {
+      llvm::Function *Fn =
+          CGM.getIntrinsic(llvm::Intrinsic::kgpu_mbar_arrive);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_mbar_wait) {
+      llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_mbar_wait);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))),
+               I32(EmitScalarExpr(E->getArg(1)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_tma_load ||
+        BuiltinID == KGPU::BI__builtin_kgpu_tma_store) {
+      bool IsLoad = BuiltinID == KGPU::BI__builtin_kgpu_tma_load;
+      llvm::Function *Fn = CGM.getIntrinsic(
+          IsLoad ? llvm::Intrinsic::kgpu_tma_load
+                 : llvm::Intrinsic::kgpu_tma_store);
+      llvm::Value *Addr = EmitScalarExpr(E->getArg(1));
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))), Ptr32(Addr),
+               I32(EmitScalarExpr(E->getArg(2))),
+               I32(EmitScalarExpr(E->getArg(3)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_umma) {
+      llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_umma);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))),
+               I32(EmitScalarExpr(E->getArg(1))),
+               I32(EmitScalarExpr(E->getArg(2))),
+               I32(EmitScalarExpr(E->getArg(3))),
+               I32(EmitScalarExpr(E->getArg(4)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_setmaxreg) {
+      llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_setmaxreg);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))),
+               I32(EmitScalarExpr(E->getArg(1)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_tmem_load32) {
+      llvm::Function *Fn =
+          CGM.getIntrinsic(llvm::Intrinsic::kgpu_tmem_load32);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))),
+               I32(EmitScalarExpr(E->getArg(1)))});
+    }
+    if (BuiltinID == KGPU::BI__builtin_kgpu_tmem_store32) {
+      llvm::Function *Fn =
+          CGM.getIntrinsic(llvm::Intrinsic::kgpu_tmem_store32);
+      return Builder.CreateCall(
+          Fn, {I32(EmitScalarExpr(E->getArg(0))),
+               I32(EmitScalarExpr(E->getArg(1))),
+               I32(EmitScalarExpr(E->getArg(2)))});
+    }
+    bool IsLoad = BuiltinID == KGPU::BI__builtin_kgpu_tmem_load128;
+    llvm::Value *Ptr = EmitScalarExpr(E->getArg(0));
+    llvm::Function *Fn = CGM.getIntrinsic(
+        IsLoad ? llvm::Intrinsic::kgpu_tmem_load128
+               : llvm::Intrinsic::kgpu_tmem_store128);
+    return Builder.CreateCall(
+        Fn, {Ptr32(Ptr), I32(EmitScalarExpr(E->getArg(1))),
+             I32(EmitScalarExpr(E->getArg(2)))});
+  }
   case KGPU::BI__builtin_kgpu_shfl_i32:
   case KGPU::BI__builtin_kgpu_shfl_i64: {
     llvm::Intrinsic::ID Sid = llvm::Intrinsic::kgpu_shfl_i32;

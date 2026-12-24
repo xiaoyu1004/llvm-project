@@ -23,6 +23,7 @@ class KGPUTTIImpl : public BasicTTIImplBase<KGPUTTIImpl> {
 public:
   explicit KGPUTTIImpl(const KGPUTargetMachine *TM, const Function &F);
   const KGPUTargetLowering *getTLI() const { return TLI; }
+  const KGPUSubtarget *getST() const { return ST; }
 
   TypeSize getRegisterBitWidth(TargetTransformInfo::RegisterKind K) const;
   InstructionCost getArithmeticInstrCost(
