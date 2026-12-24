@@ -99,15 +99,79 @@ void KGPUInstrInfo::storeRegToStackSlot(
     bool isKill, int FrameIndex, const TargetRegisterClass *RC,
     const TargetRegisterInfo *TRI, Register VReg,
     MachineInstr::MIFlag Flags) const {
-  report_fatal_error(
-      "KGPU: register spilling is not supported in C05 code generation", false);
+  Register Data = SrcReg;
+  if (RC == &KGPU::PREDRegClass) {
+    MachineInstrBuilder One = BuildMI(MBB, MI, DebugLoc(), get(KGPU::MOVI))
+                                  .addReg(KGPU::R116, RegState::Define)
+                                  .addImm(1)
+                                  .addReg(KGPU::PT)
+                                  .addImm(0);
+    (void)One;
+    BuildMI(MBB, MI, DebugLoc(), get(KGPU::SEL_R))
+        .addReg(KGPU::R116, RegState::Define)
+        .addReg(KGPU::R116)
+        .addReg(KGPU::RZ)
+        .addReg(SrcReg, getKillRegState(isKill))
+        .addImm(0)
+        .addImm(0)
+        .addReg(KGPU::PT)
+        .addImm(0);
+    Data = KGPU::R116;
+    isKill = false;
+  } else if (RC == &KGPU::UR32RegClass) {
+    BuildMI(MBB, MI, DebugLoc(), get(KGPU::UR2R))
+        .addReg(KGPU::R116, RegState::Define)
+        .addReg(SrcReg, getKillRegState(isKill))
+        .addReg(KGPU::PT)
+        .addImm(0);
+    Data = KGPU::R116;
+    isKill = false;
+  } else if (RC != &KGPU::GPR32RegClass) {
+    report_fatal_error(
+        "KGPU: unsupported register class spill to scratch", false);
+  }
+  BuildMI(MBB, MI, DebugLoc(), get(KGPU::STG_SZ))
+      .addReg(Data, getKillRegState(isKill))
+      .addFrameIndex(FrameIndex)
+      .addImm(0)
+      .addImm(4)
+      .addReg(KGPU::PT)
+      .addImm(0);
+  (void)TRI;
+  (void)VReg;
+  (void)Flags;
 }
 
 void KGPUInstrInfo::loadRegFromStackSlot(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register DestReg,
-    int FrameIndex, const TargetRegisterClass *RC,
-    const TargetRegisterInfo *TRI, Register VReg,
-    MachineInstr::MIFlag Flags) const {
-  report_fatal_error(
-      "KGPU: register spilling is not supported in C05 code generation", false);
+    int FrameIndex, const TargetRegisterClass *RC, const TargetRegisterInfo *TRI,
+    Register VReg, MachineInstr::MIFlag Flags) const {
+  Register Data = DestReg;
+  if (RC == &KGPU::PREDRegClass || RC == &KGPU::UR32RegClass)
+    Data = KGPU::R116;
+  else if (RC != &KGPU::GPR32RegClass)
+    report_fatal_error(
+        "KGPU: unsupported register class spill reload from scratch", false);
+  BuildMI(MBB, MI, DebugLoc(), get(KGPU::LDG_SZ), Data)
+      .addFrameIndex(FrameIndex)
+      .addImm(0)
+      .addImm(4)
+      .addReg(KGPU::PT)
+      .addImm(0);
+  if (RC == &KGPU::PREDRegClass) {
+    BuildMI(MBB, MI, DebugLoc(), get(KGPU::ISETPI), DestReg)
+        .addReg(KGPU::R116)
+        .addImm(0)
+        .addImm(3) // NE
+        .addReg(KGPU::PT)
+        .addImm(0);
+  } else if (RC == &KGPU::UR32RegClass) {
+    BuildMI(MBB, MI, DebugLoc(), get(KGPU::R2UR), DestReg)
+        .addReg(KGPU::R116)
+        .addReg(KGPU::UPT)
+        .addImm(0);
+  }
+  (void)TRI;
+  (void)VReg;
+  (void)Flags;
 }

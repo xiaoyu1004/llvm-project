@@ -1659,6 +1659,7 @@ bool runLowerKernelArgs(Module &M) {
   Function *ParamLoadFn = nullptr;
   for (KGPUKernelInfo &KI : Kernels) {
     Function *F = KI.F;
+    F->addFnAttr("kgpu.param.words", std::to_string(KI.ParamBytes / 4));
     if (F->arg_size() == 0)
       continue;
     if (!ParamLoadFn)
@@ -1690,6 +1691,7 @@ bool runLowerKernelArgs(Module &M) {
         M.getContext(), F->getAttributes().getFnAttrs(), AttributeSet(),
         ArrayRef<AttributeSet>()));
     NewF->copyMetadata(F, 0);
+    NewF->addFnAttr("kgpu.param.words", std::to_string(KI.ParamBytes / 4));
     if (DISubprogram *SP = F->getSubprogram()) {
       F->setSubprogram(nullptr);
       NewF->setSubprogram(SP);

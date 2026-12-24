@@ -16,6 +16,7 @@ add_public_tablegen_target(KGPUCommonTableGen)
 
 add_llvm_target(KGPUCodeGen
   KGPUAsmPrinter.cpp
+  KGPUFrameLowering.cpp
   KGPUISel.cpp
   KGPUISelLowering.cpp
   KGPUIRPasses.cpp

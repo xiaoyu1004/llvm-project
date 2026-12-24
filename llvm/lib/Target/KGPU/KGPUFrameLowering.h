@@ -19,7 +19,7 @@ public:
       : TargetFrameLowering(StackGrowsDown, Align(4), 0) {}
 
   void emitPrologue(MachineFunction &MF,
-                    MachineBasicBlock &MBB) const override {}
+                    MachineBasicBlock &MBB) const override;
   void emitEpilogue(MachineFunction &MF,
                     MachineBasicBlock &MBB) const override {}
   bool hasReservedCallFrame(const MachineFunction &MF) const override {

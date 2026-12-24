@@ -17,6 +17,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCInst.h"
@@ -446,6 +447,11 @@ void KGPUAsmPrinter::emitFunctionBodyStart() {
                            F.getName() + "'",
                        false);
   writeLine(".smem " + Twine(alignUpKGPUShared(Shared)));
+  unsigned ScratchSlots = MF.getFrameInfo().getObjectIndexEnd();
+  if (ScratchSlots != 0) {
+    writeLine(".scratch " + Twine(ScratchSlots));
+    writeLine(".hidden 2");
+  }
   EmitCurrentKernel = true;
   EmittedAnyKernel = true;
 }
