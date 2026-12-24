@@ -43,6 +43,7 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
   case hsail64:        return "hsail64";
   case hsail:          return "hsail";
   case kalimba:        return "kalimba";
+  case kgpu:           return "kgpu";
   case lanai:          return "lanai";
   case loongarch32:    return "loongarch32";
   case loongarch64:    return "loongarch64";
@@ -231,6 +232,7 @@ StringRef Triple::getArchTypePrefix(ArchType Kind) {
   case spirv64:     return "spv";
 
   case kalimba:     return "kalimba";
+  case kgpu:        return "kgpu";
   case lanai:       return "lanai";
   case shave:       return "shave";
   case wasm32:
@@ -474,6 +476,7 @@ Triple::ArchType Triple::getArchTypeForLLVMName(StringRef Name) {
     .Case("spirv32", spirv32)
     .Case("spirv64", spirv64)
     .Case("kalimba", kalimba)
+    .Case("kgpu", kgpu)
     .Case("lanai", lanai)
     .Case("shave", shave)
     .Case("wasm32", wasm32)
@@ -618,6 +621,7 @@ static Triple::ArchType parseArch(StringRef ArchName) {
             "spirv64v1.3", "spirv64v1.4", "spirv64v1.5",
             "spirv64v1.6", Triple::spirv64)
           .StartsWith("kalimba", Triple::kalimba)
+          .Case("kgpu", Triple::kgpu)
           .Case("lanai", Triple::lanai)
           .Case("renderscript32", Triple::renderscript32)
           .Case("renderscript64", Triple::renderscript64)
@@ -944,6 +948,7 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::hsail64:
   case Triple::hsail:
   case Triple::kalimba:
+  case Triple::kgpu:
   case Triple::lanai:
   case Triple::loongarch32:
   case Triple::loongarch64:
@@ -1657,6 +1662,7 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
   case llvm::Triple::hexagon:
   case llvm::Triple::hsail:
   case llvm::Triple::kalimba:
+  case llvm::Triple::kgpu:
   case llvm::Triple::lanai:
   case llvm::Triple::loongarch32:
   case llvm::Triple::m68k:
@@ -1767,6 +1773,7 @@ Triple Triple::get32BitArchVariant() const {
   case Triple::hexagon:
   case Triple::hsail:
   case Triple::kalimba:
+  case Triple::kgpu:
   case Triple::lanai:
   case Triple::loongarch32:
   case Triple::m68k:
@@ -1832,6 +1839,7 @@ Triple Triple::get64BitArchVariant() const {
   case Triple::dxil:
   case Triple::hexagon:
   case Triple::kalimba:
+  case Triple::kgpu:
   case Triple::lanai:
   case Triple::m68k:
   case Triple::msp430:
@@ -1941,6 +1949,7 @@ Triple Triple::getBigEndianArchVariant() const {
   case Triple::ve:
   case Triple::csky:
   case Triple::xtensa:
+  case Triple::kgpu:
 
   // ARM is intentionally unsupported here, changing the architecture would
   // drop any arch suffixes.
@@ -1974,6 +1983,7 @@ Triple Triple::getLittleEndianArchVariant() const {
 
   switch (getArch()) {
   case Triple::UnknownArch:
+  case Triple::kgpu:
   case Triple::lanai:
   case Triple::sparcv9:
   case Triple::systemz:
@@ -2020,6 +2030,7 @@ bool Triple::isLittleEndian() const {
   case Triple::hsail64:
   case Triple::hsail:
   case Triple::kalimba:
+  case Triple::kgpu:
   case Triple::loongarch32:
   case Triple::loongarch64:
   case Triple::mips64el:

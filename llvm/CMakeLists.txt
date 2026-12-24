@@ -505,6 +505,7 @@ set(LLVM_ALL_EXPERIMENTAL_TARGETS
   ARC
   CSKY
   DirectX
+  KGPU
   M68k
   Xtensa
 )

@@ -105,7 +105,8 @@ public:
     renderscript32, // 32-bit RenderScript
     renderscript64, // 64-bit RenderScript
     ve,             // NEC SX-Aurora Vector Engine
-    LastArchType = ve
+    kgpu,           // K-GPU: K-ISA 32-bit
+    LastArchType = kgpu
   };
   enum SubArchType {
     NoSubArch,

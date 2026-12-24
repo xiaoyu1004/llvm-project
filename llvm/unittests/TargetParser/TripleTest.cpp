@@ -2901,4 +2901,30 @@ TEST(TripleTest, isCompatibleWith) {
     EXPECT_TRUE(DoTest(C.B, C.A, C.Result));
   }
 }
+
+TEST(TripleTest, KGPUTriple) {
+  Triple T = Triple("kgpu-unknown-none");
+  EXPECT_EQ(Triple::kgpu, T.getArch());
+  EXPECT_EQ("kgpu", T.getArchName());
+  EXPECT_EQ("kgpu", Triple::getArchTypeName(Triple::kgpu));
+  EXPECT_EQ("kgpu", Triple::getArchTypePrefix(Triple::kgpu));
+  EXPECT_EQ("kgpu-unknown-none", T.str());
+  EXPECT_EQ("kgpu-unknown-none", Triple::normalize("kgpu-unknown-none"));
+  EXPECT_EQ("kgpu-unknown-none", Triple(Triple::normalize("kgpu-unknown-none")).str());
+
+  EXPECT_TRUE(T.isArch32Bit());
+  EXPECT_FALSE(T.isArch64Bit());
+  EXPECT_TRUE(T.isLittleEndian());
+  EXPECT_EQ(Triple::ELF, T.getObjectFormat());
+  EXPECT_TRUE(T.isOSBinFormatELF());
+
+  EXPECT_EQ(Triple::kgpu, T.get32BitArchVariant().getArch());
+  EXPECT_EQ(Triple::UnknownArch, T.get64BitArchVariant().getArch());
+  EXPECT_EQ(Triple::UnknownArch, T.getBigEndianArchVariant().getArch());
+  EXPECT_EQ(Triple::kgpu, T.getLittleEndianArchVariant().getArch());
+
+  EXPECT_EQ(Triple::kgpu, Triple::getArchTypeForLLVMName("kgpu"));
+  // kgpu-v1 is a CPU name, not an architecture name.
+  EXPECT_EQ(Triple::UnknownArch, Triple::getArchTypeForLLVMName("kgpu-v1"));
+}
 } // end anonymous namespace
