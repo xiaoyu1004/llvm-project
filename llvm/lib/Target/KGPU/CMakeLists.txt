@@ -15,7 +15,14 @@ tablegen(LLVM KGPUGenSubtargetInfo.inc -gen-subtarget)
 add_public_tablegen_target(KGPUCommonTableGen)
 
 add_llvm_target(KGPUCodeGen
+  KGPUAsmPrinter.cpp
+  KGPUISel.cpp
+  KGPUISelLowering.cpp
   KGPUIRPasses.cpp
+  KGPUInstrInfo.cpp
+  KGPUMCInstLower.cpp
+  KGPURegisterInfo.cpp
+  KGPUSubtarget.cpp
   KGPUTargetMachine.cpp
 
   DEPENDS

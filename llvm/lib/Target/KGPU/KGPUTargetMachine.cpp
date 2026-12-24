@@ -7,14 +7,18 @@
 //===----------------------------------------------------------------------===//
 
 #include "KGPUTargetMachine.h"
+#include "KGPUISel.h"
 #include "KGPUIRPasses.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/PassRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Utils.h"
 
 using namespace llvm;
 
@@ -33,7 +37,17 @@ public:
     addPass(createKGPUInferAddressSpacesLegacyPass());
     addPass(createKGPULowerKernelArgsLegacyPass());
     addPass(createKGPUVerifyIRLegacyPass());
+    addPass(createPromoteMemoryToRegisterPass());
   }
+
+  bool addInstSelector() override {
+    addPass(createKGPUISelPass());
+    return false;
+  }
+
+  void addMachineSSAOptimization() override {}
+  void addMachineLateOptimization() override {}
+  void addPreSched2() override {}
 };
 
 } // end anonymous namespace
@@ -66,7 +80,26 @@ KGPUTargetMachine::KGPUTargetMachine(const Target &T, const Triple &TT,
     report_fatal_error("KGPU: unsupported CPU '" + CPU +
                            "', expected 'kgpu-v1'",
                        false);
+  initializeKGPUISelPass(*PassRegistry::getPassRegistry());
+  this->TLOF = std::make_unique<TargetLoweringObjectFileELF>();
+  std::string CPUName = CPU.empty() ? std::string("kgpu-v1") : CPU.str();
+  Subtarget = std::make_unique<KGPUSubtarget>(TT, CPUName, CPUName, FS, *this);
   initAsmInfo();
+}
+
+const TargetSubtargetInfo *
+KGPUTargetMachine::getSubtargetImpl(const Function &) const {
+  return Subtarget.get();
+}
+
+bool KGPUTargetMachine::addPassesToEmitFile(
+    PassManagerBase &PM, raw_pwrite_stream &Out, raw_pwrite_stream *DwoOut,
+    CodeGenFileType FileType, bool DisableVerify,
+    MachineModuleInfoWrapperPass *MMIWP) {
+  // KASM text must not include MC verbose assembly comments.
+  Options.MCOptions.AsmVerbose = false;
+  return CodeGenTargetMachineImpl::addPassesToEmitFile(
+      PM, Out, DwoOut, FileType, DisableVerify, MMIWP);
 }
 
 TargetTransformInfo

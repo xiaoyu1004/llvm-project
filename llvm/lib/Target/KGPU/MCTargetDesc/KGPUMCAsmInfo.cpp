@@ -22,4 +22,6 @@ KGPUMCAsmInfo::KGPUMCAsmInfo(const Triple & /*TheTriple*/,
   PrivateGlobalPrefix = ".L";
   SupportsDebugInformation = false;
   ExceptionsType = ExceptionHandling::None;
+  HasDotTypeDotSizeDirective = false;
+  HasSingleParameterDotFile = false;
 }

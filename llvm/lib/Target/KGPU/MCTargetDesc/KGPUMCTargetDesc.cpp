@@ -9,6 +9,7 @@
 #include "KGPUMCTargetDesc.h"
 #include "KGPUInstPrinter.h"
 #include "KGPUMCAsmInfo.h"
+#include "KGPUTargetStreamer.h"
 #include "TargetInfo/KGPUTargetInfo.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -17,6 +18,7 @@
 #include "llvm/MC/MCInstPrinter.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -101,4 +103,12 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeKGPUTargetMC() {
   // Register the MCInstPrinter.
   TargetRegistry::RegisterMCInstPrinter(getTheKGPUTarget(),
                                         createKGPUInstPrinter);
+
+  // Register the KASM target streamer to suppress generic section directives.
+  TargetRegistry::RegisterAsmTargetStreamer(
+      getTheKGPUTarget(),
+      [](MCStreamer &S, formatted_raw_ostream &,
+         MCInstPrinter *) -> MCTargetStreamer * {
+        return new KGPUTargetStreamer(S);
+      });
 }

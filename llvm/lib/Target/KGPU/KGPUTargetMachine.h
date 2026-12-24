@@ -9,8 +9,10 @@
 #ifndef LLVM_LIB_TARGET_KGPU_KGPUTARGETMACHINE_H
 #define LLVM_LIB_TARGET_KGPU_KGPUTARGETMACHINE_H
 
+#include "KGPUSubtarget.h"
 #include "llvm/CodeGen/CodeGenTargetMachineImpl.h"
 #include "llvm/Target/TargetMachine.h"
+#include <memory>
 #include <optional>
 
 namespace llvm {
@@ -30,10 +32,20 @@ public:
   TargetPassConfig *createPassConfig(PassManagerBase &PM) override;
   void registerPassBuilderCallbacks(PassBuilder &PB) override;
 
-  // Minimal C02 stub: no SelectionDAG lowering is implemented yet.
-  const TargetSubtargetInfo *getSubtargetImpl(const Function &) const override {
-    return nullptr;
+  const TargetSubtargetInfo *getSubtargetImpl(const Function &) const override;
+  TargetLoweringObjectFile *getObjFileLowering() const override {
+    return TLOF.get();
   }
+  bool targetSchedulesPostRAScheduling() const override { return true; }
+  bool addPassesToEmitFile(PassManagerBase &PM, raw_pwrite_stream &Out,
+                           raw_pwrite_stream *DwoOut, CodeGenFileType FileType,
+                           bool DisableVerify = true,
+                           MachineModuleInfoWrapperPass *MMIWP = nullptr) override;
+
+  std::unique_ptr<TargetLoweringObjectFile> TLOF;
+
+private:
+  std::unique_ptr<KGPUSubtarget> Subtarget;
 };
 
 } // namespace llvm
