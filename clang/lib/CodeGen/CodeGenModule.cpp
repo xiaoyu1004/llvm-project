@@ -5765,6 +5765,14 @@ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
   if (NeedsGlobalCtor || NeedsGlobalDtor)
     EmitCXXGlobalVarDeclInitFunc(D, GV, NeedsGlobalCtor);
 
+  // KGPU TMA pipelines address shared memory by row index, so a static
+  // __shared__ declaration can be intentionally unused by C loads/stores.
+  // Keep the allocation alive so it still reserves shared-memory bytes.
+  if (LangOpts.CUDA && LangOpts.CUDAIsDevice &&
+      D->hasAttr<CUDASharedAttr>() &&
+      getTarget().getTriple().getArch() == llvm::Triple::kgpu)
+    addUsedOrCompilerUsedGlobal(GV);
+
   SanitizerMD->reportGlobal(GV, *D, NeedsGlobalCtor);
 
   // Emit global variable debug information.

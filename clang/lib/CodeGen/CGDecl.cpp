@@ -39,6 +39,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Type.h"
+#include "llvm/TargetParser/Triple.h"
 #include <optional>
 
 using namespace clang;
@@ -446,6 +447,13 @@ void CodeGenFunction::EmitStaticVarDecl(const VarDecl &D,
   if (D.hasAttr<RetainAttr>())
     CGM.addUsedGlobal(var);
   else if (D.hasAttr<UsedAttr>())
+    CGM.addUsedOrCompilerUsedGlobal(var);
+
+  // KGPU TMA pipelines address shared memory by row index, so a static
+  // __shared__ declaration can be intentionally unused by C loads/stores.
+  // Keep the allocation alive so it still reserves shared-memory bytes.
+  if (isCudaSharedVar &&
+      CGM.getTarget().getTriple().getArch() == llvm::Triple::kgpu)
     CGM.addUsedOrCompilerUsedGlobal(var);
 
   if (CGM.getCodeGenOpts().KeepPersistentStorageVariables)

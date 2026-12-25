@@ -2604,6 +2604,29 @@ static bool verifyAsyncProtocol(Module &M) {
     };
     SmallVector<Pending, 8> PendingOps;
     bool UnsyncedUMMA = false;
+    // UMMA completion notifications also prove that the shared-memory regions
+    // read by that UMMA are free. Pre-scan the notified regions so a producer
+    // waiting on an empty mbarrier can release matching TMA transfers.
+    DenseMap<uint64_t, SmallVector<std::pair<uint64_t, uint64_t>, 8>>
+        ReleasedRegions;
+    for (Instruction &I : instructions(F)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->getIntrinsicID() != Intrinsic::kgpu_umma)
+        continue;
+      auto *RowA = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+      auto *RowB = dyn_cast<ConstantInt>(CB->getArgOperand(2));
+      auto *Mbar = dyn_cast<ConstantInt>(CB->getArgOperand(3));
+      auto *Flags = dyn_cast<ConstantInt>(CB->getArgOperand(4));
+      if (!RowA || !RowB || !Mbar || !Flags)
+        continue;
+      uint64_t FV = Flags->getZExtValue();
+      uint64_t MB = Mbar->getZExtValue();
+      if (!(FV & 1u) || MB > 7)
+        continue;
+      uint64_t Span = (FV & 4u) ? 32u : 64u;  // in 32-byte units
+      ReleasedRegions[MB].push_back({RowA->getZExtValue() * 2u, Span});
+      ReleasedRegions[MB].push_back({RowB->getZExtValue() * 2u, Span});
+    }
     for (Instruction &I : instructions(F)) {
       auto *CB = dyn_cast<CallBase>(&I);
       if (!CB)
@@ -2645,10 +2668,20 @@ static bool verifyAsyncProtocol(Module &M) {
           return kgpuError(M, I, "KGPU MBAR.WAIT references uninitialized "
                                  "barrier in kernel '" + F.getName() + "'");
         uint64_t ID = Id->getZExtValue();
+        auto RegionIt = ReleasedRegions.find(ID);
         PendingOps.erase(
             std::remove_if(PendingOps.begin(), PendingOps.end(),
                            [&](const Pending &P) {
-                             return P.Mbar == ID || P.Mbar == UINT64_MAX;
+                             if (P.Mbar == ID || P.Mbar == UINT64_MAX)
+                               return true;
+                             if (P.Span == 0 ||
+                                 RegionIt == ReleasedRegions.end())
+                               return false;
+                             for (const auto &R : RegionIt->second)
+                               if (!(P.Base + P.Span <= R.first ||
+                                     R.first + R.second <= P.Base))
+                                 return true;
+                             return false;
                            }),
             PendingOps.end());
         UnsyncedUMMA = false;
