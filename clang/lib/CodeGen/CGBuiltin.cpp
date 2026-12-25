@@ -21544,6 +21544,9 @@ Value *CodeGenFunction::EmitKGPUBuiltinExpr(unsigned BuiltinID,
   case KGPU::BI__builtin_kgpu_read_smid:
     ID = llvm::Intrinsic::kgpu_read_smid;
     break;
+  case KGPU::BI__builtin_kgpu_read_warpid:
+    ID = llvm::Intrinsic::kgpu_read_warpid;
+    break;
   case KGPU::BI__builtin_kgpu_sync_threads: {
     llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::kgpu_barrier);
     return Builder.CreateCall(Fn);

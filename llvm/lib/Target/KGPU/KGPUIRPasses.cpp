@@ -2796,6 +2796,7 @@ bool isWarpUniformValue(const Value *V,
       if (N.starts_with("llvm.kgpu.param.load") ||
           N == "llvm.kgpu.read.ctaid.x" || N == "llvm.kgpu.read.ctaid.y" ||
           N == "llvm.kgpu.read.ctaid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.warpid" ||
           N == "llvm.kgpu.read.nctaid.x" ||
           N == "llvm.kgpu.read.nctaid.y" ||
           N == "llvm.kgpu.read.nctaid.z")

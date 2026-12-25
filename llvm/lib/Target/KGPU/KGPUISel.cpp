@@ -1120,6 +1120,15 @@ void KGPUISel::selectIntrinsic(CallInst *CI) {
     Values[CI] = ValueRef{D, false, Register(), false, 32};
     return;
   }
+  if (Name == "llvm.kgpu.read.warpid") {
+    Register D = newUR();
+    MachineInstrBuilder MIB = startMI(KGPU::S2UR);
+    MIB.addReg(D, RegState::Define);
+    MIB.addImm(0x01); // SR_WARPID
+    addUniformGuard(MIB);
+    Values[CI] = ValueRef{D, true, Register(), false, 32};
+    return;
+  }
   if (Name == "llvm.kgpu.membar.gpu" || Name == "llvm.kgpu.membar.cta") {
     MachineInstrBuilder MIB = startMI(KGPU::MEMBAR);
     MIB.addImm(Name.ends_with(".gpu") ? 1 : 0);
@@ -3285,6 +3294,7 @@ static bool isUniformIR(const Value *V) {
       if (N.starts_with("llvm.kgpu.param.load") ||
           N == "llvm.kgpu.read.ctaid.x" || N == "llvm.kgpu.read.ctaid.y" ||
           N == "llvm.kgpu.read.ctaid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.warpid" ||
           N == "llvm.kgpu.read.nctaid.x" ||
           N == "llvm.kgpu.read.nctaid.y" ||
           N == "llvm.kgpu.read.nctaid.z")
@@ -5035,6 +5045,7 @@ bool KGPUISel::isUniformCFGValue(const Value *V,
       if (N.starts_with("llvm.kgpu.param.load") ||
           N == "llvm.kgpu.read.ctaid.x" || N == "llvm.kgpu.read.ctaid.y" ||
           N == "llvm.kgpu.read.ctaid.z" || N == "llvm.kgpu.read.ntid.x" ||
+          N == "llvm.kgpu.read.warpid" ||
           N == "llvm.kgpu.read.nctaid.x" ||
           N == "llvm.kgpu.read.nctaid.y" ||
           N == "llvm.kgpu.read.nctaid.z")
